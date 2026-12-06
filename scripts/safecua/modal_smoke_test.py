@@ -36,9 +36,10 @@ volume = modal.Volume.from_name("halo-runs", create_if_missing=True, version=2)
     secrets=[modal.Secret.from_name("huggingface-secret")],
     timeout=600,
 )
-def smoke_test() -> dict:
+def smoke_test(hold_seconds: int = 0) -> dict:
     import os
     import subprocess
+    import time
 
     import torch
     import whitehalo as wh
@@ -49,6 +50,22 @@ def smoke_test() -> dict:
 
     gpu_name = torch.cuda.get_device_name(0)
     vram_gb = round(torch.cuda.get_device_properties(0).total_memory / (1024**3), 1)
+
+    if hold_seconds > 0:
+        print(f"H200 active ({gpu_name}, {vram_gb} GB) — running GPU load for {hold_seconds}s...", flush=True)
+        a = torch.randn((4096, 4096), device="cuda", dtype=torch.bfloat16)
+        b = torch.randn((4096, 4096), device="cuda", dtype=torch.bfloat16)
+        end = time.time() + hold_seconds
+        iters = 0
+        while time.time() < end:
+            _ = a @ b
+            torch.cuda.synchronize()
+            iters += 1
+            if iters % 200 == 0:
+                rem = max(0, int(end - time.time()))
+                print(f"  still running on H200 ({rem}s left, {iters} matmuls)...", flush=True)
+        del a, b
+        torch.cuda.empty_cache()
 
     hf_user = HfApi(token=os.environ["HF_TOKEN"]).whoami()["name"]
     recipe_path = str(wh.example("examples/sft/inkling2/inkling2-mini-1gpu-lora.yaml"))
@@ -69,6 +86,6 @@ def smoke_test() -> dict:
 
 
 @app.local_entrypoint()
-def main() -> None:
-    res = smoke_test.remote()
+def main(hold_seconds: int = 0) -> None:
+    res = smoke_test.remote(hold_seconds=hold_seconds)
     print("SMOKE TEST PASSED:", res)

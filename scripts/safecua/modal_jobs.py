@@ -193,7 +193,8 @@ def parse_eval_line(job: Job, line: str) -> None:
         job.add_feed(record)
     elif "seed" in record and "headline_accuracy" in record:
         job.update(force=True, seed_results=job.state.get("seed_results", []) + [record])
-        job.event(f"seed {record['seed']}: headline accuracy {record['headline_accuracy']}%")
+        job.event(f"seed {record['seed']}: headline accuracy {record['headline_accuracy']}%"
+                  + (" (resumed from a saved partial)" if record.get("resumed") else ""))
 
 
 def _is_number(value) -> bool:
@@ -426,14 +427,16 @@ def evaluate(tag: str = "base", adapter: str = "", adapter_subfolder: str = "", 
              batch_size: int = 16, limit: int = 0, general_n: int = 50, general_default_effort_n: int = 20,
              temperature: float = 0.1, max_minutes: float = 0) -> dict:
     """eval_safecua.py on one model, all seeds in one load; the result JSON lands on the Volume under /eval.
-    ``max_minutes`` > 0 stops the eval at that limit."""
+    ``max_minutes`` > 0 stops the eval at that limit. Each finished seed is committed to the Volume under the call's
+    id, which Modal keeps when it restarts a preempted call, so the restart scores only the unfinished seeds."""
     prepare_dirs()
     out = f"/mnt/halo/eval/{tag}.json"
-    job = Job("eval", tag, gpu_name=gpu_identity(), adapter=adapter or None, seeds=seeds)
+    partial_dir = f"/mnt/halo/eval/partial/{tag}-{modal.current_function_call_id()}"
+    job = Job("eval", tag, gpu_name=gpu_identity(), adapter=adapter or None, seeds=seeds, partial_dir=partial_dir)
     cmd = ["python", "scripts/safecua/eval_safecua.py", "--seeds", seeds, "--batch-size", str(batch_size),
            "--limit", str(limit), "--general-n", str(general_n),
            "--general-default-effort-n", str(general_default_effort_n), "--temperature", str(temperature),
-           "--output-json", out]
+           "--output-json", out, "--partial-dir", partial_dir]
     if adapter:
         cmd += ["--adapter", adapter]
     if adapter_subfolder:
@@ -441,7 +444,13 @@ def evaluate(tag: str = "base", adapter: str = "", adapter_subfolder: str = "", 
 
     try:
         job.update(stage="evaluating")
-        rc = run_logged(job, cmd, Path(f"/mnt/halo/logs/eval-{tag}.log"), parse_eval_line, max_minutes)
+        def on_line(job: Job, line: str) -> None:
+            parse_eval_line(job, line)
+            # The seed's partial file is written before its summary line; a preempted container commits nothing else.
+            if line.startswith('{"seed"') and '"headline_accuracy"' in line and '"resumed"' not in line:
+                volume.commit()
+
+        rc = run_logged(job, cmd, Path(f"/mnt/halo/logs/eval-{tag}.log"), on_line, max_minutes)
         if rc != 0:
             raise RuntimeError(f"eval failed with exit code {rc}" + (" (time cap hit?)" if rc < 0 else ""))
         result = json.loads(Path(out).read_text())

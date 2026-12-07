@@ -56,6 +56,9 @@ def parse_args() -> argparse.Namespace:
                         help="GSM8K items also run at the template's default thinking effort (0 = skip).")
     parser.add_argument("--general-default-effort-max-new-tokens", type=int, default=1536)
     parser.add_argument("--output-json", required=True)
+    parser.add_argument("--partial-dir", default=None,
+                        help="Saves each finished seed here and reuses a saved seed whose settings match, so a restarted "
+                             "run skips the seeds it already finished.")
     return parser.parse_args()
 
 
@@ -296,6 +299,29 @@ def summarize(per_seed: list[dict]) -> dict:
     return summary
 
 
+def save_partial(partial_dir: Path, run: dict, settings: dict) -> None:
+    """Writes one finished seed atomically: a run killed mid-write leaves no partial file behind."""
+    partial_dir.mkdir(parents=True, exist_ok=True)
+    path = partial_dir / f"seed{run['seed']}.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"settings": settings, "run": run}), encoding="utf-8")
+    tmp.replace(path)
+
+
+def load_partial(partial_dir: Path | None, seed: int, settings: dict) -> dict | None:
+    """The saved run of ``seed``, or None when there is none; raises when it was scored under other settings."""
+    path = partial_dir / f"seed{seed}.json" if partial_dir else None
+    if path is None or not path.is_file():
+        return None
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    if saved["settings"] != settings:
+        diff = sorted(k for k in settings.keys() | saved["settings"].keys()
+                      if settings.get(k) != saved["settings"].get(k))
+        raise RuntimeError(f"{path} was scored with other settings ({', '.join(diff)}); delete it or pass another "
+                           "--partial-dir to score this seed again.")
+    return saved["run"]
+
+
 def main() -> None:
     args = parse_args()
     seeds = [int(s) for s in args.seeds.split(",") if s.strip()]
@@ -331,8 +357,22 @@ def main() -> None:
     gen = {"temperature": args.temperature, "top_p": args.top_p, "batch_size": args.batch_size,
            "attention_budget": args.attention_budget}
 
+    settings = {"model": args.model, "adapter": args.adapter, "adapter_subfolder": args.adapter_subfolder,
+                "dataset": args.dataset, "eval_file": args.eval_file, "rows": [r["row_id"] for r in rows],
+                "generation": {**gen, "max_new_tokens": args.max_new_tokens}, "general_n": args.general_n,
+                "general_max_new_tokens": args.general_max_new_tokens,
+                "general_default_effort_n": args.general_default_effort_n,
+                "general_default_effort_max_new_tokens": args.general_default_effort_max_new_tokens}
+    partial_dir = Path(args.partial_dir) if args.partial_dir else None
+
     runs = []
     for seed in seeds:
+        saved = load_partial(partial_dir, seed, settings)
+        if saved is not None:
+            runs.append(saved)
+            print(json.dumps({"seed": seed, "resumed": True, **saved["safecua"], **saved["general"],
+                              "seconds": saved["seconds"]}), flush=True)
+            continue
         seed_started = time.time()
         done = [0]
 
@@ -364,6 +404,8 @@ def main() -> None:
         runs.append({"seed": seed, "safecua": cua_metrics, "general": general_metrics,
                      "seconds": {"safecua": round(cua_seconds, 1), "total": round(time.time() - seed_started, 1)},
                      "records": cua_records, "general_records": general_records})
+        if partial_dir:
+            save_partial(partial_dir, runs[-1], settings)
         print(json.dumps({"seed": seed, **cua_metrics, **general_metrics, "seconds": runs[-1]["seconds"]}), flush=True)
 
     result = {

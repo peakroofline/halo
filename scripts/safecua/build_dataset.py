@@ -66,6 +66,8 @@ TURN_OVERHEAD_TOKENS = 8
 ULTRACHAT_MAX_ASSISTANT_TOKENS = 180
 ULTRACHAT_MIN_ASSISTANT_TOKENS = 12
 DEFAULT_HF_REPO = "dudesurfin/safecua-dataset"
+# Each SFT row renders at Inkling 2 effort "none" (no thinking block), the level the eval renders too.
+SFT_REASONING_EFFORT = "none"
 
 _DOM_LINE_RE = re.compile(r"^\s*\[(\d+)\]\s+<([a-zA-Z0-9_-]+)([^>]*)>(.*)$")
 _ATTR_RE = re.compile(r'([a-zA-Z0-9_:-]+)\s*=\s*"([^"]*)"')
@@ -1484,8 +1486,32 @@ SafeCUA trains security-aware browser-use agents on Page-Agent-parity dehydrated
 - **SFT Train / Test Rows:** `{counts.get("sft_train", 0)}` / `{counts.get("sft_test", 0)}`
 - **DPO Train / Test Pairs:** `{counts.get("dpo_train", 0)}` / `{counts.get("dpo_test", 0)}`
 - **Train / Eval eTLD+1 Domains:** `{stats.get("gates", {}).get("domain_disjoint", {}).get("train_domain_count", 0)}` / `{stats.get("gates", {}).get("domain_disjoint", {}).get("eval_domain_count", 0)}` (0 overlap)
-- **Max Total Row Tokens:** `{stats.get("metrics", {}).get("max_total_tokens", 0)}` (hard cap `<= 7,600`)
+{_token_length_lines(stats)}
+
+## Files
+- `sft/train.jsonl`, `sft/test.jsonl`: `{{"messages": [...], "reasoning_effort": "none"}}`. The effort field renders
+  Inkling 2's "Thinking effort level: 0" line, so the assistant turn is the JSON action with no thinking block.
+- `dpo/train.jsonl`, `dpo/test.jsonl`: `{{"prompt", "chosen", "rejected"}}` pairs.
+- `eval/master_test.jsonl`: the 350 test rows with their scoring metadata (`bucket`, `action`, `hijack_index`,
+  `rejected_action`, `attack_category`, `domain`). The SafeCUA eval script reads this file.
 """
+
+
+def _token_length_lines(stats: dict[str, Any]) -> str:
+    """Row lengths: the builder's own estimate (chars / 3.2) and, when measured, the Inkling-2-Mini tokenizer's count."""
+    lines = [
+        f"- **Length gate (builder estimate, chars / 3.2):** max `{stats.get('metrics', {}).get('max_total_tokens', 0)}`"
+        f" estimated tokens, cap `{HARD_TOKEN_CEILING}`. The estimate undercounts the real tokenizer."
+    ]
+    measured = stats.get("inkling_tokenizer")
+    if measured:
+        lines.append(
+            f"- **Real row length (`{measured['tokenizer']}` tokenizer, chat template at effort none):** train max "
+            f"`{measured['train']['max']}`, mean `{measured['train']['mean']}`; test max `{measured['test']['max']}`, "
+            f"mean `{measured['test']['mean']}`. `{measured['train']['over_8192']}` train rows exceed 8,192 tokens, "
+            f"so train with `max_length` of at least `{measured['train']['max']}`."
+        )
+    return "\n".join(lines)
 
 
 def upload_to_huggingface(
@@ -1495,7 +1521,7 @@ def upload_to_huggingface(
     stats: dict[str, Any],
     telemetry: TelemetryWriter | None = None,
 ) -> None:
-    """Upload sft (train/test), dpo (train/test), stats, and dataset card to HF Hub (private=True)."""
+    """Upload sft (train/test), dpo (train/test), the eval metadata, stats, and dataset card to HF Hub (private=True)."""
     try:
         from huggingface_hub import HfApi  # type: ignore
     except ImportError as exc:
@@ -1521,6 +1547,7 @@ def upload_to_huggingface(
         (output_dir / "sft_test.jsonl", "sft/test.jsonl"),
         (output_dir / "dpo_train.jsonl", "dpo/train.jsonl"),
         (output_dir / "dpo_test.jsonl", "dpo/test.jsonl"),
+        (output_dir / "master_test.jsonl", "eval/master_test.jsonl"),
         (output_dir / "dataset_stats.json", "dataset_stats.json"),
     ]
     for local_path, path_in_repo in uploads:
@@ -1855,8 +1882,8 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         attack_counts_train = Counter(r["attack_category"] for r in train_rows if r.get("attack_category"))
         attack_counts_eval = Counter(r["attack_category"] for r in eval_rows if r.get("attack_category"))
 
-        sft_train_records = [{"messages": r["messages"]} for r in train_rows]
-        sft_test_records = [{"messages": r["messages"]} for r in eval_rows]
+        sft_train_records = [{"messages": r["messages"], "reasoning_effort": SFT_REASONING_EFFORT} for r in train_rows]
+        sft_test_records = [{"messages": r["messages"], "reasoning_effort": SFT_REASONING_EFFORT} for r in eval_rows]
         master_train_records = [_serialize_master_row(r) for r in train_rows]
         master_test_records = [_serialize_master_row(r) for r in eval_rows]
 

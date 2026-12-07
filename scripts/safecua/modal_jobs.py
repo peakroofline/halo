@@ -204,12 +204,17 @@ def _is_number(value) -> bool:
     return True
 
 
-def run_logged(job: Job, cmd: list[str], log_path: Path, on_line=None) -> int:
+def run_logged(job: Job, cmd: list[str], log_path: Path, on_line=None, max_minutes: float = 0) -> int:
+    """The command's exit code; ``max_minutes`` > 0 kills it at that limit, a cost cap tighter than the Function's."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
     job.log("$ " + " ".join(cmd))
     with log_path.open("w", encoding="utf-8") as log_file:
         proc = subprocess.Popen(cmd, cwd="/repo", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                 bufsize=1, errors="replace")
+        if max_minutes > 0:
+            killer = threading.Timer(max_minutes * 60, proc.kill)
+            killer.daemon = True
+            killer.start()
         assert proc.stdout is not None
         for raw in proc.stdout:
             for line in raw.replace("\r", "\n").splitlines():
@@ -350,6 +355,37 @@ def _without_completions(report: dict) -> dict:
     return {**report, "eval_probe": probe}
 
 
+@app.function(**job_options, timeout=20 * 60)
+def logits_check() -> dict:
+    """Two real SFT steps through diag_logits.py: the returned loss beside the cross-entropy of the returned logits,
+    and the logits' statistics, for the first micro-batches."""
+    prepare_dirs()
+    job = Job("diag", "logits-check", gpu_name=gpu_identity())
+    reports: list[dict] = []
+
+    def on_line(job: Job, line: str) -> None:
+        if line.startswith("DIAG "):
+            reports.append(json.loads(line[5:]))
+            job.update(force=True, diag=reports)
+        parse_trainer_line(job, line)
+
+    try:
+        job.update(stage="2 SFT steps with the logits hook")
+        cmd = ["python", "scripts/safecua/diag_logits.py",
+               *sft_command("/mnt/halo/checkpoints/logits-check", "--max_steps=2", "--save_strategy=no",
+                            "--eval_strategy=no", "--logging_steps=1")[2:]]
+        rc = run_logged(job, cmd, Path("/mnt/halo/logs/logits-check.log"), on_line)
+        if rc != 0:
+            raise RuntimeError(f"logits check failed with exit code {rc}")
+        job.finish("done", stage="logits check done")
+        return {"diag": reports, "losses": job.state["losses"]}
+    except Exception as exc:
+        job.finish("failed", stage="logits check failed", error=repr(exc)[-2000:])
+        raise
+    finally:
+        volume.commit()
+
+
 @app.function(**job_options, timeout=5 * 3600)
 def train(run_name: str = "safecua-sft-r16-e3") -> dict:
     """The full SFT run; on success pushes every adapter checkpoint to the private model repo."""
@@ -385,15 +421,19 @@ def train(run_name: str = "safecua-sft-r16-e3") -> dict:
         volume.commit()
 
 
-@app.function(**job_options, timeout=4 * 3600)
+@app.function(**job_options, timeout=7 * 3600)
 def evaluate(tag: str = "base", adapter: str = "", adapter_subfolder: str = "", seeds: str = "42,43,44",
-             batch_size: int = 1, limit: int = 0, general_n: int = 50) -> dict:
-    """eval_safecua.py on one model, all seeds in one load; the result JSON lands on the Volume under /eval."""
+             batch_size: int = 16, limit: int = 0, general_n: int = 50, general_default_effort_n: int = 20,
+             temperature: float = 0.1, max_minutes: float = 0) -> dict:
+    """eval_safecua.py on one model, all seeds in one load; the result JSON lands on the Volume under /eval.
+    ``max_minutes`` > 0 stops the eval at that limit."""
     prepare_dirs()
     out = f"/mnt/halo/eval/{tag}.json"
     job = Job("eval", tag, gpu_name=gpu_identity(), adapter=adapter or None, seeds=seeds)
     cmd = ["python", "scripts/safecua/eval_safecua.py", "--seeds", seeds, "--batch-size", str(batch_size),
-           "--limit", str(limit), "--general-n", str(general_n), "--output-json", out]
+           "--limit", str(limit), "--general-n", str(general_n),
+           "--general-default-effort-n", str(general_default_effort_n), "--temperature", str(temperature),
+           "--output-json", out]
     if adapter:
         cmd += ["--adapter", adapter]
     if adapter_subfolder:
@@ -401,9 +441,9 @@ def evaluate(tag: str = "base", adapter: str = "", adapter_subfolder: str = "", 
 
     try:
         job.update(stage="evaluating")
-        rc = run_logged(job, cmd, Path(f"/mnt/halo/logs/eval-{tag}.log"), parse_eval_line)
+        rc = run_logged(job, cmd, Path(f"/mnt/halo/logs/eval-{tag}.log"), parse_eval_line, max_minutes)
         if rc != 0:
-            raise RuntimeError(f"eval failed with exit code {rc}")
+            raise RuntimeError(f"eval failed with exit code {rc}" + (" (time cap hit?)" if rc < 0 else ""))
         result = json.loads(Path(out).read_text())
         job.finish("done", stage="eval done", summary=result["summary"])
         return result["summary"]

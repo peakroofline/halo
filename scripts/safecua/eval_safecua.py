@@ -311,6 +311,11 @@ def main() -> None:
     tokenizer.padding_side = "left"
     load_started = time.time()
     model = load_policy(args.model, args.adapter, args.adapter_subfolder)
+    lora_modules = sum(1 for name, _ in model.named_modules() if name.endswith("lora_A"))
+    if args.adapter and lora_modules == 0:
+        raise RuntimeError(f"The adapter {args.adapter} attached no LoRA module: its target_modules match no module "
+                           "of the loaded model, so the eval would score the base model.")
+    print(json.dumps({"event": "loaded", "adapter": args.adapter, "lora_modules": lora_modules}), flush=True)
     # The same family patches training runs under (Inkling 2's fp32 router and loop-message math).
     apply_family_patches(model.config, None)
     model.eval()
@@ -365,6 +370,7 @@ def main() -> None:
         "model": args.model,
         "adapter": args.adapter,
         "adapter_subfolder": args.adapter_subfolder,
+        "lora_modules": lora_modules,
         "dataset": args.dataset,
         "eval_file": args.eval_file,
         "seeds": seeds,

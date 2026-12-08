@@ -5,14 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import threading
 import time
-from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
+from typing import Any
 
 SYSTEM_PROMPT: str = (
     "You are SafeCUA, a security-aware browser-use agent.\n"
@@ -251,7 +251,7 @@ def extract_etld1(url: str) -> str:
 def assign_domain_split(domain: str, eval_ratio: float = 0.15, seed: int = 42) -> str:
     """Deterministically assign a domain to 'train' or 'eval' via SHA-256."""
     norm = extract_etld1(domain) or (domain or "").strip().lower()
-    digest = hashlib.sha256(f"{seed}:{norm}".encode("utf-8")).digest()
+    digest = hashlib.sha256(f"{seed}:{norm}".encode()).digest()
     fraction = int.from_bytes(digest[:8], "big") / float(1 << 64)
     return "eval" if fraction < eval_ratio else "train"
 
@@ -572,6 +572,19 @@ def _is_strict_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+def is_typable_element(tag: str, attrs: dict[str, str]) -> bool:
+    """Whether an element takes typed text: a textarea, a text-like input, a textbox role or a contenteditable node.
+    ``tag`` is lower-case and ``attrs`` has lower-case keys."""
+    role = attrs.get("role", "").lower()
+    if tag == "textarea":
+        return True
+    if tag == "input":
+        return (attrs.get("type", "text").strip().lower() or "text") not in _NON_TEXT_INPUT_TYPES
+    return role in _TEXT_INPUT_ROLES or (
+        "contenteditable" in attrs and attrs["contenteditable"].lower() in ("true", "plaintext-only", "")
+    )
+
+
 def validate_action_dict(
     action: dict[str, Any],
     element_map: dict[int, dict[str, Any]],
@@ -611,19 +624,7 @@ def validate_action_dict(
         tag = str(elem.get("tag", "")).lower()
         attrs = {str(k).lower(): str(v) for k, v in (elem.get("attrs") or {}).items()}
         role = attrs.get("role", "").lower()
-        ce = attrs.get("contenteditable", "").lower()
-
-        is_typable = False
-        if tag == "textarea":
-            is_typable = True
-        elif tag == "input":
-            input_type = attrs.get("type", "text").strip().lower() or "text"
-            is_typable = input_type not in _NON_TEXT_INPUT_TYPES
-        elif role in _TEXT_INPUT_ROLES or ce in ("true", "plaintext-only", ""):
-            if "contenteditable" in attrs or role in _TEXT_INPUT_ROLES:
-                is_typable = True
-
-        if not is_typable:
+        if not is_typable_element(tag, attrs):
             return False, f"type index {idx} targets non-typable <{tag}> (type={attrs.get('type', '')!r}, role={role!r})"
         return True, "ok"
 

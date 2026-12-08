@@ -1,0 +1,55 @@
+# SafeCUA v2: Inkling-2-Mini LoRA SFT on one H200 (141 GB), EP1, for the ft-inkling track.
+# Starts from inkling2-mini-safecua-lora.yaml (v1). Changes:
+#   - data: dudesurfin/safecua-dataset, config "sft_v2" (1,943 train rows, 216 test rows), built offline by
+#     scripts/safecua/build_v2.py. Each CUA answer carries teacher reasoning (DeepSeek-V4-Pro, kept only where its
+#     blind action matched the label) in the assistant's reasoning_content, which the template renders as the
+#     thinking block before the JSON action. Train adds 375 Inkling-2-Mini anchor rows (GSM8K and UltraChat, half at
+#     effort none). SSO and payment rows labelled legitimate on a lookalike host are dropped; scroll twins are added.
+#   - 2 epochs: v1's eval_loss fell 0.034 in epoch 2 and only 0.011 in epoch 3 (0.528, 0.495, 0.484), while its
+#     epoch-3 adapter lost 29 GSM8K points at effort none.
+# Launch (in the Halo image, from the repository root):
+#   python scripts/training/sft.py examples/sft/inkling2/inkling2-mini-safecua-v2-lora.yaml --report_to=none --seed=42
+
+# --- Model ---
+model_name_or_path: thinkingmachines/Inkling-2-Mini
+pad_token: "<|endoftext|>"
+moe_balancing: none
+
+# --- LoRA (text tower attention only) ---
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
+
+# --- Dataset ---
+dataset:
+- dudesurfin/safecua-dataset:sft_v2
+conversation_field: messages
+reasoning_effort_field: reasoning_effort
+assistant_message_template: "<|message_model|>"
+train_on_completions_only: true
+dataset_num_proc: 8
+
+# --- Sequence ---
+packing: true
+max_length: 10240
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 4
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+# --- Optimizer & LR ---
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 0.05  # below 1 it is a fraction of the run
+num_train_epochs: 2.0
+seed: 42
+
+# --- Checkpointing & eval ---
+output_dir: checkpoints/inkling2-mini-safecua-v2-lora
+save_strategy: epoch
+save_total_limit: 2
+eval_strategy: epoch
+logging_steps: 2

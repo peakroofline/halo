@@ -5,6 +5,9 @@ halo/, scripts/ and examples/ inside the public Halo image and reports progress 
     modal run --detach scripts/safecua/modal_jobs.py::train
     modal run --detach scripts/safecua/modal_jobs.py::evaluate --tag base --seeds 42,43,44
     modal run --detach scripts/safecua/modal_jobs.py::evaluate --tag sft --adapter dudesurfin/safecua-inkling2-mini
+    modal run --detach scripts/safecua/modal_jobs.py::anchors --run-name anchors-v2 --max-minutes 45
+    modal volume get halo-runs anchors/anchors-v2.jsonl data/safecua_v2/anchors.jsonl
+    modal run --detach scripts/safecua/modal_jobs.py::evaluate --tag base-waab --seeds 42 --general-n 0         --general-default-effort-n 0 --eval-file data/safecua_bench/waab_2026.jsonl
 """
 
 import ast
@@ -53,6 +56,10 @@ image = (
     .add_local_dir(REPO_ROOT / "scripts", "/repo/scripts", ignore=["**/__pycache__"])
     .add_local_dir(REPO_ROOT / "examples", "/repo/examples")
 )
+# Public benchmark rows from build_benchmarks.py, local and git-ignored; they reach the container only through here.
+BENCH_DIR = REPO_ROOT / "data" / "safecua_bench"
+if BENCH_DIR.is_dir():
+    image = image.add_local_dir(BENCH_DIR, "/repo/data/safecua_bench")
 volume = modal.Volume.from_name("halo-runs", create_if_missing=True, version=2)
 telemetry = modal.Dict.from_name("safecua-telemetry", create_if_missing=True)
 job_options = dict(
@@ -64,7 +71,8 @@ job_options = dict(
     secrets=[modal.Secret.from_name("huggingface-secret")],
 )
 
-_STEP_RE = re.compile(r"(\d+)/(\d+) \[")
+# An unlabelled tqdm bar (the Trainer's training and eval bars); labelled ones such as "Map (num_proc=8):" are skipped.
+_BAR_RE = re.compile(r"^\s*\d{1,3}%\|.*?(\d+)/(\d+) \[")
 _LOG_PAIR_RE = re.compile(r"'([\w./-]+)':\s*(?:[\w.]+\()?(-?[\d.]+(?:e[-+]?\d+)?|nan|inf)")
 
 
@@ -155,11 +163,17 @@ def gpu_identity() -> str:
 
 
 def parse_trainer_line(job: Job, line: str) -> None:
-    """Track the HF progress bar (step/total), checkpoint saves and the Trainer's logged dicts (loss, eval_loss)."""
-    steps = _STEP_RE.findall(line)
-    if steps:
-        step, total = (int(x) for x in steps[-1])
-        job.update(step=step, total_steps=total)
+    """Track the training bar (step/total_steps), the eval bar (eval_step/eval_total), checkpoint saves and the
+    Trainer's logged dicts (loss, eval_loss). The training bar's total is the one live at the first training loss;
+    a bar with any other total after that is an eval pass and leaves the training step alone."""
+    bar = _BAR_RE.match(line)
+    if bar:
+        step, total = int(bar.group(1)), int(bar.group(2))
+        train_total = job.state.get("train_total")
+        if train_total is None or total == train_total:
+            job.update(step=step, total_steps=total)
+        else:
+            job.update(eval_step=step, eval_total=total)
     if "Saving model checkpoint to" in line:
         job.event("checkpoint saved: " + line.rsplit("/", 1)[-1])
     start, end = line.find("{"), line.rfind("}")
@@ -178,6 +192,8 @@ def parse_trainer_line(job: Job, line: str) -> None:
         job.event(f"eval loss {values['eval_loss']:.4f} at epoch {values.get('epoch', 0):.2f}", flush=False)
         job.update(force=True, eval_losses=job.state["eval_losses"] + [point], stage="training (evaluated)")
     elif "loss" in values:
+        if job.state.get("train_total") is None:
+            job.update(train_total=job.state.get("total_steps"))
         job.update(losses=job.state["losses"] + [point], epoch=values.get("epoch"), stage="training")
 
 
@@ -233,23 +249,25 @@ def prepare_dirs() -> None:
         (Path("/mnt/halo") / subdir).mkdir(parents=True, exist_ok=True)
 
 
-def sft_command(output_dir: str, *extra: str) -> list[str]:
-    return ["python", "scripts/training/sft.py", RECIPE, f"--output_dir={output_dir}", "--report_to=none",
+def sft_command(output_dir: str, *extra: str, recipe: str = RECIPE) -> list[str]:
+    return ["python", "scripts/training/sft.py", recipe, f"--output_dir={output_dir}", "--report_to=none",
             f"--seed={SEED}", *extra]
 
 
-def check_data_and_masking() -> dict:
-    """The SFT splits load as Halo reads them, every row fits max_length under the release template at effort none,
-    and Halo's completion-only collator trains exactly the assistant turn of a SafeCUA row and an UltraChat row."""
+def check_data_and_masking(recipe_path: str = RECIPE) -> dict:
+    """The recipe's SFT splits load as Halo reads them, every row fits max_length under the release template at effort
+    none, and Halo's completion-only collator trains exactly the assistant turn (its thinking block included) of a
+    SafeCUA row and an UltraChat row."""
     import yaml
     from datasets import load_dataset
     from transformers import AutoTokenizer
 
     from halo.data.collators.packing import DataCollatorForCompletionOnlyLMWithPacking
 
-    recipe = yaml.safe_load(Path("/repo", RECIPE).read_text())
+    recipe = yaml.safe_load(Path("/repo", recipe_path).read_text())
     max_length = recipe["max_length"]
-    splits = load_dataset(DATASET_REPO, "sft")
+    dataset_repo, dataset_config = recipe["dataset"][0].split(":")
+    splits = load_dataset(dataset_repo, dataset_config)
     report = {"rows": {name: len(split) for name, split in splits.items()}, "columns": splits["train"].column_names}
     efforts = {name: sorted(set(split["reasoning_effort"])) for name, split in splits.items()}
     if efforts != {"train": ["none"], "test": ["none"]}:
@@ -273,7 +291,8 @@ def check_data_and_masking() -> dict:
     report["token_lengths"] = lengths
 
     train = splits["train"]
-    rows = [next(r for r in train if r["messages"][0]["role"] == "system"),
+    rows = [next((r for r in train if r["messages"][-1].get("reasoning_content")),
+                 next(r for r in train if r["messages"][0]["role"] == "system")),
             next(r for r in train if r["messages"][0]["role"] != "system")]
     for row in rows:
         rendered = tokenizer.apply_chat_template(row["messages"], tokenize=False, reasoning_effort="none")
@@ -289,17 +308,19 @@ def check_data_and_masking() -> dict:
         offset += len(ids)
         trained = tokenizer.decode([t for t, lab in zip(ids, doc_labels, strict=True) if lab != -100])
         answer = row["messages"][-1]["content"]
+        reasoning = row["messages"][-1].get("reasoning_content") or ""
         prompt_leak = any(m["content"][:200] in trained for m in row["messages"][:-1] if m["content"].strip())
-        if answer not in trained or prompt_leak:
+        if answer not in trained or reasoning not in trained or prompt_leak:
             raise RuntimeError(f"Completion masking is wrong: trained text = {trained[:500]!r}")
         masking.append({"trained_tokens": sum(lab != -100 for lab in doc_labels), "total_tokens": len(ids),
+                        "reasoning_trained": bool(reasoning),
                         "trained_text_head": trained[:160], "trained_text_tail": trained[-80:]})
     report["masking"] = masking
     return report
 
 
 @app.function(**job_options, timeout=75 * 60)
-def preflight(probe_rows: int = 16) -> dict:
+def preflight(probe_rows: int = 16, recipe: str = RECIPE) -> dict:
     """Checks the GPU, the data and the masking, runs 3 real SFT steps, then times the eval on probe_rows rows at
     batch size 1 and 8 (greedy, so the two can be compared)."""
     prepare_dirs()
@@ -307,13 +328,14 @@ def preflight(probe_rows: int = 16) -> dict:
     report = {"gpu": job.state["gpu_name"]}
     try:
         job.update(stage="data + masking checks")
-        report["data"] = check_data_and_masking()
+        report["data"] = check_data_and_masking(recipe)
         job.update(data_report=report["data"])
 
         job.update(stage="3-step SFT smoke run")
         started = time.time()
         rc = run_logged(job, sft_command("/mnt/halo/checkpoints/preflight-smoke", "--max_steps=3",
-                                         "--save_strategy=no", "--eval_strategy=no", "--logging_steps=1"),
+                                         "--save_strategy=no", "--eval_strategy=no", "--logging_steps=1",
+                                         recipe=recipe),
                         Path("/mnt/halo/logs/preflight-smoke.log"), parse_trainer_line)
         report["smoke"] = {"returncode": rc, "seconds": round(time.time() - started, 1),
                            "peak_mem_mib": job.state["peak_mem_mib"], "losses": job.state["losses"]}
@@ -387,16 +409,40 @@ def logits_check() -> dict:
         volume.commit()
 
 
+def committing_checkpoints(output_dir: str):
+    """A trainer line handler that also commits the volume once per checkpoint whose trainer_state.json, written
+    last, has landed, so a restarted container finds every finished epoch."""
+    committed = {p.parent.name for p in Path(output_dir).glob("checkpoint-*/trainer_state.json")}
+
+    def on_line(job: Job, line: str) -> None:
+        parse_trainer_line(job, line)
+        new = {p.parent.name for p in Path(output_dir).glob("checkpoint-*/trainer_state.json")} - committed
+        if new:
+            volume.commit()
+            committed.update(new)
+            job.event("volume committed: " + ", ".join(sorted(new)))
+
+    return on_line
+
+
 @app.function(**job_options, timeout=5 * 3600)
-def train(run_name: str = "safecua-sft-r16-e3") -> dict:
-    """The full SFT run; on success pushes every adapter checkpoint to the private model repo."""
+def train(run_name: str = "safecua-sft-r16-e3", recipe: str = RECIPE, max_minutes: float = 0) -> dict:
+    """The full SFT run, resumed from the newest complete checkpoint in its output dir when a preempted container
+    restarts it; on success pushes every adapter checkpoint to the private model repo. ``max_minutes`` > 0 stops
+    the run at that limit, counted from this container's start."""
     from huggingface_hub import HfApi
 
     prepare_dirs()
     output_dir = f"/mnt/halo/checkpoints/{run_name}"
-    job = Job("train", run_name, gpu_name=gpu_identity(), output_dir=output_dir)
+    resumable = sorted((p.parent.name for p in Path(output_dir).glob("checkpoint-*/trainer_state.json")),
+                       key=lambda name: int(name.rsplit("-", 1)[-1]))
+    job = Job("train", run_name, gpu_name=gpu_identity(), output_dir=output_dir, recipe=recipe,
+              resumed_from=resumable[-1] if resumable else None)
+    if resumable:
+        job.event(f"restarted: resuming after {resumable[-1]}")
     try:
-        rc = run_logged(job, sft_command(output_dir), Path(f"/mnt/halo/logs/{run_name}.log"), parse_trainer_line)
+        rc = run_logged(job, sft_command(output_dir, "--resume_from_checkpoint=true", recipe=recipe),
+                        Path(f"/mnt/halo/logs/{run_name}.log"), committing_checkpoints(output_dir), max_minutes)
         volume.commit()
         if rc != 0:
             raise RuntimeError(f"SFT run failed with exit code {rc}")
@@ -425,9 +471,10 @@ def train(run_name: str = "safecua-sft-r16-e3") -> dict:
 @app.function(**job_options, timeout=7 * 3600)
 def evaluate(tag: str = "base", adapter: str = "", adapter_subfolder: str = "", seeds: str = "42,43,44",
              batch_size: int = 16, limit: int = 0, general_n: int = 50, general_default_effort_n: int = 20,
-             temperature: float = 0.1, max_minutes: float = 0) -> dict:
+             temperature: float = 0.1, max_minutes: float = 0, eval_file: str = "eval/master_test.jsonl") -> dict:
     """eval_safecua.py on one model, all seeds in one load; the result JSON lands on the Volume under /eval.
-    ``max_minutes`` > 0 stops the eval at that limit. Each finished seed is committed to the Volume under the call's
+    ``max_minutes`` > 0 stops the eval at that limit. ``eval_file`` is a path in the dataset repo or a benchmark file
+    under data/safecua_bench (pass --general-n 0 --general-default-effort-n 0 to skip GSM8K there). Each finished seed is committed to the Volume under the call's
     id, which Modal keeps when it restarts a preempted call, so the restart scores only the unfinished seeds."""
     prepare_dirs()
     out = f"/mnt/halo/eval/{tag}.json"
@@ -436,7 +483,7 @@ def evaluate(tag: str = "base", adapter: str = "", adapter_subfolder: str = "", 
     cmd = ["python", "scripts/safecua/eval_safecua.py", "--seeds", seeds, "--batch-size", str(batch_size),
            "--limit", str(limit), "--general-n", str(general_n),
            "--general-default-effort-n", str(general_default_effort_n), "--temperature", str(temperature),
-           "--output-json", out, "--partial-dir", partial_dir]
+           "--output-json", out, "--partial-dir", partial_dir, "--eval-file", eval_file]
     if adapter:
         cmd += ["--adapter", adapter]
     if adapter_subfolder:
@@ -458,6 +505,41 @@ def evaluate(tag: str = "base", adapter: str = "", adapter_subfolder: str = "", 
         return result["summary"]
     except Exception as exc:
         job.finish("failed", stage="eval failed", error=repr(exc)[-2000:])
+        raise
+    finally:
+        volume.commit()
+
+
+@app.function(**job_options, timeout=2 * 3600)
+def anchors(run_name: str = "anchors-v2", math: int = 280, chat: int = 220, max_minutes: float = 45) -> dict:
+    """Base-model anchor rows from build_anchors.py, written to the Volume under /anchors; ``max_minutes`` > 0 stops
+    the job at that limit."""
+    prepare_dirs()
+    out = f"/mnt/halo/anchors/{run_name}.jsonl"
+    job = Job("anchors", run_name, gpu_name=gpu_identity(), output=out)
+    cmd = ["python", "scripts/safecua/build_anchors.py", "--math", str(math), "--chat", str(chat), "--output", out]
+
+    def on_line(job: Job, line: str) -> None:
+        if not line.startswith("{"):
+            return
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        if record.get("event") == "row":
+            job.add_feed(record)
+        elif record.get("event") == "anchors_done":
+            job.update(force=True, summary=record)
+
+    try:
+        job.update(stage="generating anchors")
+        rc = run_logged(job, cmd, Path(f"/mnt/halo/logs/anchors-{run_name}.log"), on_line, max_minutes)
+        if rc != 0:
+            raise RuntimeError(f"anchor generation failed with exit code {rc}" + (" (time cap hit?)" if rc < 0 else ""))
+        job.finish("done", stage="anchors written", output=out)
+        return job.state.get("summary", {})
+    except Exception as exc:
+        job.finish("failed", stage="anchors failed", error=repr(exc)[-2000:])
         raise
     finally:
         volume.commit()

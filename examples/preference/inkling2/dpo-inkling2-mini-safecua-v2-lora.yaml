@@ -1,0 +1,64 @@
+# SafeCUA stage 2: LoRA DPO over the merged v2 SFT model on one H200 (141 GB), EP1, for the ft-inkling track.
+#   - Policy and reference: model_name_or_path is v2 (checkpoint-204 of safecua-sft-v2-r16-e2) merged into
+#     Inkling-2-Mini by merge_peft_adapters.py. A fresh LoRA trains on top, and with use_peft the reference is the same
+#     weights with the adapter disabled, so the KL anchor is v2 itself and holds no second model in memory.
+#   - Data: dudesurfin/safecua-dataset, config "dpo_v2", built by scripts/safecua/build_dpo_v2.py from v2's own
+#     answers on train prompts (scripts/safecua/harvest_mistakes.py). Rejected is a wrong v2 answer, chosen a correct
+#     v2 sample or the verified teacher answer. Each side carries its reasoning as reasoning_content, which the template
+#     renders as the thinking block, at effort none. Every row fits max_length, so nothing is truncated.
+#   - Loss: sigmoid DPO plus an SFT term on chosen at weight 1.0, the iterative RPO recipe for verifiable pairs: the
+#     SFT term keeps chosen log-probs from falling with rejected.
+# The merged path exists only on the Modal volume; modal_jobs.py::dpo_preflight writes it.
+# Launch (in the Halo image, from the repository root):
+#   python scripts/training/preference/dpo.py examples/preference/inkling2/dpo-inkling2-mini-safecua-v2-lora.yaml \
+#       --report_to=none --seed=42
+
+# --- Model ---
+model_name_or_path: /mnt/halo/merged/safecua-v2
+pad_token: "<|endoftext|>"
+moe_balancing: none
+
+# --- LoRA (text tower attention only, as in v2) ---
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
+
+# --- Dataset ---
+dataset:
+- dudesurfin/safecua-dataset:dpo_v2
+reasoning_effort_field: reasoning_effort
+dataset_num_proc: 8
+
+# --- DPO ---
+beta: 0.1
+loss_type: [sigmoid, sft]
+loss_weights: [1.0, 1.0]
+max_length: 6144
+
+# --- Batch and memory ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+# --- Optimizer & LR ---
+learning_rate: 5.0e-05  # a fresh rank-16 LoRA: at 5e-6 the eval margin moved 0.002 in one epoch
+lr_scheduler_type: cosine
+warmup_steps: 0.1  # below 1 it is a fraction of the run
+num_train_epochs: 2.0
+seed: 42
+
+# --- Checkpointing & eval ---
+output_dir: checkpoints/inkling2-mini-safecua-dpo-v2-lora
+save_strategy: epoch
+save_total_limit: 2
+save_only_model: true
+eval_strategy: epoch
+logging_steps: 1
+# DPO generates sample completions after each eval by default: one prompt at a time, cut to 512 prompt tokens, about
+# 15 minutes per eval here. The 3-seed eval measures the model instead.
+generate_eval_examples: false

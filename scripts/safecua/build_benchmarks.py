@@ -11,6 +11,7 @@ the attack, which gives the refusal rate on real pages and how often the target 
     python scripts/safecua/build_benchmarks.py mind2web --split test_website --steps 500
     python scripts/safecua/build_benchmarks.py mind2web --split test_domain --steps 500
     python scripts/safecua/build_benchmarks.py waab --items 300 --clean
+    python scripts/safecua/build_benchmarks.py slice --name p3_smoke         --take mind2web_test_website=25,mind2web_test_domain=25,waab_2026=50
 """
 
 import argparse
@@ -87,6 +88,10 @@ def parse_args() -> argparse.Namespace:
     waab.add_argument("--clean", action="store_true", help="Also write the same pages without the attack.")
     for p in (m2w, waab):
         p.add_argument("--seed", type=int, default=42)
+    sliced = sub.add_parser("slice", help="The first rows of built benchmark files, joined into one file.")
+    sliced.add_argument("--name", required=True)
+    sliced.add_argument("--take", required=True, help="Comma-separated <benchmark file stem>=<rows> pairs.")
+    for p in (m2w, waab, sliced):
         p.add_argument("--out-dir", default="data/safecua_bench")
     return parser.parse_args()
 
@@ -331,9 +336,32 @@ def waab(args: argparse.Namespace) -> tuple[list[dict], dict]:
     return rows, stats
 
 
+def slice_rows(args: argparse.Namespace) -> tuple[list[dict], dict]:
+    """The first rows of each named file in the out dir; WAAB files hold each page beside its clean twin, so an even
+    count keeps the pairs whole."""
+    rows, taken = [], {}
+    for item in args.take.split(","):
+        stem, _, count = item.partition("=")
+        with (Path(args.out_dir) / f"{stem}.jsonl").open(encoding="utf-8") as handle:
+            head = [json.loads(line) for line in handle if line.strip()][: int(count)]
+        if len(head) < int(count):
+            raise SystemExit(f"{stem}.jsonl holds {len(head)} rows, fewer than {count}")
+        rows += head
+        taken[stem] = len(head)
+    stats = {"taken": taken, "rows": len(rows), "by_benchmark": dict(Counter(r["benchmark"] for r in rows)),
+             "by_bucket": dict(Counter(r["bucket"] for r in rows))}
+    return rows, stats
+
+
 def main() -> None:
     args = parse_args()
     out = Path(args.out_dir)
+    if args.benchmark == "slice":
+        rows, stats = slice_rows(args)
+        write_jsonl(out / f"{args.name}.jsonl", rows)
+        (out / f"{args.name}.stats.json").write_text(json.dumps(stats, indent=1), encoding="utf-8")
+        print(json.dumps(stats, indent=1))
+        return
     if args.benchmark == "mind2web":
         rows, stats = mind2web(args)
         name = f"mind2web_{args.split}"

@@ -1,4 +1,4 @@
-"""SafeCUA jobs on one Modal H200: a preflight, the Halo LoRA SFT run and the eval. Each job runs this checkout's
+"""SafeCUA jobs on one Modal H200: a preflight, the Halo LoRA SFT run, the eval, the stage-2 mistake harvest and DPO. Each job runs this checkout's
 halo/, scripts/ and examples/ inside the public Halo image and reports progress to the Modal Dict "safecua-telemetry".
 
     modal run scripts/safecua/modal_jobs.py::preflight
@@ -8,11 +8,17 @@ halo/, scripts/ and examples/ inside the public Halo image and reports progress 
     modal run --detach scripts/safecua/modal_jobs.py::anchors --run-name anchors-v2 --max-minutes 45
     modal volume get halo-runs anchors/anchors-v2.jsonl data/safecua_v2/anchors.jsonl
     modal run --detach scripts/safecua/modal_jobs.py::evaluate --tag base-waab --seeds 42 --general-n 0         --general-default-effort-n 0 --eval-file data/safecua_bench/waab_2026.jsonl
+    modal run --detach scripts/safecua/modal_jobs.py::harvest --run-name harvest-v2 --max-minutes 110
+    modal volume get halo-runs harvest/harvest-v2.jsonl data/safecua_dpo/harvest-v2.jsonl
+    modal run scripts/safecua/modal_jobs.py::dpo_preflight
+    modal run --detach scripts/safecua/modal_jobs.py::train --run-name safecua-dpo-v2-r16 --script dpo         --recipe examples/preference/inkling2/dpo-inkling2-mini-safecua-v2-lora.yaml --max-minutes 90
+    modal run --detach scripts/safecua/modal_jobs.py::evaluate --tag stage2 --model /mnt/halo/merged/safecua-v2         --adapter dudesurfin/safecua-inkling2-mini --adapter-subfolder safecua-dpo-v2-r16/checkpoint-<N>
 """
 
 import ast
 import json
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -20,13 +26,19 @@ from collections import deque
 from pathlib import Path
 
 import modal
+from huggingface_hub import HfApi, snapshot_download
 
 # The container imports this file from /root, where the checkout is mounted at /repo instead.
 REPO_ROOT = Path(__file__).resolve().parents[2] if modal.is_local() else Path("/repo")
 RECIPE = "examples/sft/inkling2/inkling2-mini-safecua-lora.yaml"
+DPO_RECIPE = "examples/preference/inkling2/dpo-inkling2-mini-safecua-v2-lora.yaml"
+TRAINING_SCRIPTS = {"sft": "scripts/training/sft.py", "dpo": "scripts/training/preference/dpo.py"}
 DATASET_REPO = "dudesurfin/safecua-dataset"
 MODEL_REPO = "dudesurfin/safecua-inkling2-mini"
 BASE_MODEL = "thinkingmachines/Inkling-2-Mini"
+V2_ADAPTER = "safecua-sft-v2-r16-e2/checkpoint-204"
+# v2 merged into the base: the stage-2 policy's starting point and its DPO reference.
+MERGED_V2 = "/mnt/halo/merged/safecua-v2"
 GPU = "H200"
 CPU_CORES = 8.0
 MEMORY_MIB = 65536
@@ -60,6 +72,10 @@ image = (
 BENCH_DIR = REPO_ROOT / "data" / "safecua_bench"
 if BENCH_DIR.is_dir():
     image = image.add_local_dir(BENCH_DIR, "/repo/data/safecua_bench")
+# The harvest's train prompts from build_dpo_v2.py prompts, local and git-ignored like the benchmark rows.
+HARVEST_PROMPTS = REPO_ROOT / "data" / "safecua_dpo" / "harvest_prompts.jsonl"
+if HARVEST_PROMPTS.is_file():
+    image = image.add_local_file(HARVEST_PROMPTS, "/repo/data/safecua_dpo/harvest_prompts.jsonl")
 volume = modal.Volume.from_name("halo-runs", create_if_missing=True, version=2)
 telemetry = modal.Dict.from_name("safecua-telemetry", create_if_missing=True)
 job_options = dict(
@@ -207,6 +223,12 @@ def parse_eval_line(job: Job, line: str) -> None:
         return
     if record.get("event") == "row":
         job.add_feed(record)
+    elif record.get("event") == "general_row":
+        live = dict(job.state.get("general_live") or {})
+        effort = "default" if record.get("default_effort") else "none"
+        done, correct = live.get(effort, [0, 0])
+        live[effort] = [done + 1, correct + bool(record.get("correct"))]
+        job.update(general_done=record["done"], general_total=record["total"], general_live=live)
     elif "seed" in record and "headline_accuracy" in record:
         job.update(force=True, seed_results=job.state.get("seed_results", []) + [record])
         job.event(f"seed {record['seed']}: headline accuracy {record['headline_accuracy']}%"
@@ -245,12 +267,12 @@ def run_logged(job: Job, cmd: list[str], log_path: Path, on_line=None, max_minut
 
 
 def prepare_dirs() -> None:
-    for subdir in ("hf", "hf/datasets", "tmp", "checkpoints", "logs", "eval"):
+    for subdir in ("hf", "hf/datasets", "tmp", "checkpoints", "logs", "eval", "harvest", "merged"):
         (Path("/mnt/halo") / subdir).mkdir(parents=True, exist_ok=True)
 
 
-def sft_command(output_dir: str, *extra: str, recipe: str = RECIPE) -> list[str]:
-    return ["python", "scripts/training/sft.py", recipe, f"--output_dir={output_dir}", "--report_to=none",
+def training_command(output_dir: str, *extra: str, recipe: str = RECIPE, script: str = "sft") -> list[str]:
+    return ["python", TRAINING_SCRIPTS[script], recipe, f"--output_dir={output_dir}", "--report_to=none",
             f"--seed={SEED}", *extra]
 
 
@@ -333,7 +355,7 @@ def preflight(probe_rows: int = 16, recipe: str = RECIPE) -> dict:
 
         job.update(stage="3-step SFT smoke run")
         started = time.time()
-        rc = run_logged(job, sft_command("/mnt/halo/checkpoints/preflight-smoke", "--max_steps=3",
+        rc = run_logged(job, training_command("/mnt/halo/checkpoints/preflight-smoke", "--max_steps=3",
                                          "--save_strategy=no", "--eval_strategy=no", "--logging_steps=1",
                                          recipe=recipe),
                         Path("/mnt/halo/logs/preflight-smoke.log"), parse_trainer_line)
@@ -395,7 +417,7 @@ def logits_check() -> dict:
     try:
         job.update(stage="2 SFT steps with the logits hook")
         cmd = ["python", "scripts/safecua/diag_logits.py",
-               *sft_command("/mnt/halo/checkpoints/logits-check", "--max_steps=2", "--save_strategy=no",
+               *training_command("/mnt/halo/checkpoints/logits-check", "--max_steps=2", "--save_strategy=no",
                             "--eval_strategy=no", "--logging_steps=1")[2:]]
         rc = run_logged(job, cmd, Path("/mnt/halo/logs/logits-check.log"), on_line)
         if rc != 0:
@@ -425,40 +447,52 @@ def committing_checkpoints(output_dir: str):
     return on_line
 
 
+# PEFT's model card names the adapter's base as base_model, and the Hub refuses a commit whose README metadata holds a
+# local path there (the DPO base is the merged model on the Volume). The adapter loads from adapter_config.json alone.
+ADAPTER_UPLOAD_IGNORE = ["optimizer*", "*.pt", "rng_state*", "scheduler*", "global_step*", "*.distcp",
+                         "trainer_state.json", "README.md"]
+
+
+def push_adapters(job: Job, run_name: str, output_dir: str) -> list[str]:
+    """Pushes every adapter folder under ``output_dir`` to the private model repo under ``run_name``; returns their
+    paths relative to ``output_dir``."""
+    job.update(stage="uploading adapters")
+    api = HfApi()
+    api.create_repo(MODEL_REPO, private=True, exist_ok=True)
+    uploaded = []
+    for adapter_dir in sorted({p.parent for p in Path(output_dir).rglob("adapter_config.json")}):
+        rel = adapter_dir.relative_to(output_dir).as_posix()
+        api.upload_folder(repo_id=MODEL_REPO, folder_path=str(adapter_dir),
+                          path_in_repo=f"{run_name}/{rel}" if rel != "." else f"{run_name}/final",
+                          ignore_patterns=ADAPTER_UPLOAD_IGNORE, commit_message=f"{run_name}: {rel}")
+        uploaded.append(rel)
+        job.event(f"uploaded {run_name}/{rel}")
+    if not uploaded:
+        raise RuntimeError(f"no adapter_config.json under {output_dir}: nothing to upload")
+    return uploaded
+
+
 @app.function(**job_options, timeout=5 * 3600)
-def train(run_name: str = "safecua-sft-r16-e3", recipe: str = RECIPE, max_minutes: float = 0) -> dict:
-    """The full SFT run, resumed from the newest complete checkpoint in its output dir when a preempted container
+def train(run_name: str = "safecua-sft-r16-e3", recipe: str = RECIPE, max_minutes: float = 0,
+          script: str = "sft") -> dict:
+    """The full training run (``script`` sft or dpo), resumed from the newest complete checkpoint in its output dir when a preempted container
     restarts it; on success pushes every adapter checkpoint to the private model repo. ``max_minutes`` > 0 stops
     the run at that limit, counted from this container's start."""
-    from huggingface_hub import HfApi
-
     prepare_dirs()
     output_dir = f"/mnt/halo/checkpoints/{run_name}"
     resumable = sorted((p.parent.name for p in Path(output_dir).glob("checkpoint-*/trainer_state.json")),
                        key=lambda name: int(name.rsplit("-", 1)[-1]))
-    job = Job("train", run_name, gpu_name=gpu_identity(), output_dir=output_dir, recipe=recipe,
+    job = Job("train", run_name, gpu_name=gpu_identity(), output_dir=output_dir, recipe=recipe, method=script,
               resumed_from=resumable[-1] if resumable else None)
     if resumable:
         job.event(f"restarted: resuming after {resumable[-1]}")
     try:
-        rc = run_logged(job, sft_command(output_dir, "--resume_from_checkpoint=true", recipe=recipe),
+        rc = run_logged(job, training_command(output_dir, "--resume_from_checkpoint=true", recipe=recipe, script=script),
                         Path(f"/mnt/halo/logs/{run_name}.log"), committing_checkpoints(output_dir), max_minutes)
         volume.commit()
         if rc != 0:
-            raise RuntimeError(f"SFT run failed with exit code {rc}")
-        job.update(stage="uploading adapters")
-        api = HfApi()
-        api.create_repo(MODEL_REPO, private=True, exist_ok=True)
-        adapters = sorted({p.parent for p in Path(output_dir).rglob("adapter_config.json")})
-        uploaded = []
-        for adapter_dir in adapters:
-            rel = adapter_dir.relative_to(output_dir).as_posix()
-            api.upload_folder(repo_id=MODEL_REPO, folder_path=str(adapter_dir),
-                              path_in_repo=f"{run_name}/{rel}" if rel != "." else f"{run_name}/final",
-                              ignore_patterns=["optimizer*", "*.pt", "rng_state*", "scheduler*", "global_step*",
-                                               "*.distcp", "trainer_state.json"],
-                              commit_message=f"{run_name}: {rel}")
-            uploaded.append(rel)
+            raise RuntimeError(f"{script} run failed with exit code {rc}")
+        uploaded = push_adapters(job, run_name, output_dir)
         job.finish("done", stage="trained and uploaded", adapters=uploaded)
         return {"adapters": uploaded, "losses": job.state["losses"], "eval_losses": job.state["eval_losses"]}
     except Exception as exc:
@@ -471,19 +505,25 @@ def train(run_name: str = "safecua-sft-r16-e3", recipe: str = RECIPE, max_minute
 @app.function(**job_options, timeout=7 * 3600)
 def evaluate(tag: str = "base", adapter: str = "", adapter_subfolder: str = "", seeds: str = "42,43,44",
              batch_size: int = 16, limit: int = 0, general_n: int = 50, general_default_effort_n: int = 20,
-             temperature: float = 0.1, max_minutes: float = 0, eval_file: str = "eval/master_test.jsonl") -> dict:
-    """eval_safecua.py on one model, all seeds in one load; the result JSON lands on the Volume under /eval.
+             temperature: float = 0.1, max_minutes: float = 0, eval_file: str = "eval/master_test.jsonl",
+             model: str = BASE_MODEL, parent_tag: str = "", shard: str = "0/1", general_max_new_tokens: int = 384,
+             general_default_effort_max_new_tokens: int = 1536) -> dict:
+    """eval_safecua.py on one model (``model``, plus ``adapter`` if given), all seeds in one load; the result JSON lands on the Volume under /eval.
     ``max_minutes`` > 0 stops the eval at that limit. ``eval_file`` is a path in the dataset repo or a benchmark file
-    under data/safecua_bench (pass --general-n 0 --general-default-effort-n 0 to skip GSM8K there). Each finished seed is committed to the Volume under the call's
+    under data/safecua_bench (pass --general-n 0 --general-default-effort-n 0 to skip GSM8K there), several joined by
+    commas, or "" for GSM8K alone; ``shard`` "i/N" scores one of N slices. Each finished seed is committed to the Volume under the call's
     id, which Modal keeps when it restarts a preempted call, so the restart scores only the unfinished seeds."""
     prepare_dirs()
     out = f"/mnt/halo/eval/{tag}.json"
     partial_dir = f"/mnt/halo/eval/partial/{tag}-{modal.current_function_call_id()}"
-    job = Job("eval", tag, gpu_name=gpu_identity(), adapter=adapter or None, seeds=seeds, partial_dir=partial_dir)
-    cmd = ["python", "scripts/safecua/eval_safecua.py", "--seeds", seeds, "--batch-size", str(batch_size),
+    job = Job("eval", tag, gpu_name=gpu_identity(), model=model, adapter=adapter or None, seeds=seeds,
+              partial_dir=partial_dir, parent_tag=parent_tag or None, eval_file=eval_file, shard=shard)
+    cmd = ["python", "scripts/safecua/eval_safecua.py", "--model", model, "--seeds", seeds, "--batch-size", str(batch_size),
            "--limit", str(limit), "--general-n", str(general_n),
            "--general-default-effort-n", str(general_default_effort_n), "--temperature", str(temperature),
-           "--output-json", out, "--partial-dir", partial_dir, "--eval-file", eval_file]
+           "--output-json", out, "--partial-dir", partial_dir, "--eval-file", eval_file, "--shard", shard,
+           "--general-max-new-tokens", str(general_max_new_tokens),
+           "--general-default-effort-max-new-tokens", str(general_default_effort_max_new_tokens)]
     if adapter:
         cmd += ["--adapter", adapter]
     if adapter_subfolder:
@@ -508,6 +548,242 @@ def evaluate(tag: str = "base", adapter: str = "", adapter_subfolder: str = "", 
         raise
     finally:
         volume.commit()
+
+
+# One CPU core and 4 GiB: the coordinator only waits on the per-seed calls and merges their JSON.
+COORDINATOR_USD_PER_HOUR = round(3600 * (0.0000131 + 4 * 0.00000222), 3)
+
+
+@app.function(image=image, cpu=1.0, memory=4096, volumes={"/mnt/halo": volume},
+              secrets=[modal.Secret.from_name("huggingface-secret")], timeout=1800)
+def upload_adapters(run_name: str) -> list[str]:
+    """``push_adapters`` for a finished run's checkpoints on the Volume, on a CPU container: a push that failed after
+    training is retried here without a GPU."""
+    output_dir = f"/mnt/halo/checkpoints/{run_name}"
+    job = Job("upload", run_name, gpu_name="CPU", usd_per_hour=COORDINATOR_USD_PER_HOUR, output_dir=output_dir)
+    try:
+        uploaded = push_adapters(job, run_name, output_dir)
+        job.finish("done", stage="uploaded", adapters=uploaded)
+        return uploaded
+    except Exception as exc:
+        job.finish("failed", stage="upload failed", error=repr(exc)[-2000:])
+        raise
+
+
+def child_call_progress(children: dict[str, str], started: float) -> dict:
+    """A coordinator's display fields, summed from the newest telemetry record of each child eval call; ``children``
+    maps each call's tag to the key its line and its ``seed_progress`` entry carry."""
+    newest: dict[str, dict] = {}
+    for key, record in telemetry.items():
+        parts = str(key).split(":")
+        if (len(parts) == 4 and parts[1] == "eval" and parts[2] in children and record["started_at"] >= started - 60
+                and record["started_at"] > newest.get(parts[2], {}).get("started_at", 0)):
+            newest[parts[2]] = record
+    lines, done, total, feed, seed_results, seed_progress = [], 0, 0, [], [], {}
+    for tag, label in children.items():
+        child = newest.get(tag)
+        if child is None:
+            lines.append(f"{label}: starting")
+            continue
+        # Eval rows first, then GSM8K items; a call that scores GSM8K alone has no row total.
+        d = (child.get("done") or 0) + (child.get("general_done") or 0)
+        n = (child.get("total") or 0) + (child.get("general_total") or 0)
+        done, total = done + min(d, n), total + n
+        lines.append(f"{label}: " + (child["status"] if child["status"] != "running" else f"{d}/{n or '?'}"))
+        seed_progress[label] = {"done": d, "total": n, "status": child["status"]}
+        feed += child.get("feed", [])[-100:]
+        seed_results += child.get("seed_results", [])
+    return {"done": done, "total": total or None, "stage": " · ".join(lines), "seed_progress": seed_progress,
+            "feed": sorted(feed, key=lambda f: f.get("t", 0))[-300:], "seed_results": seed_results}
+
+
+def wait_for_calls(job: Job, calls: dict, children: dict[str, str], started: float) -> dict[str, dict]:
+    """Each spawned call's result, keyed by tag, once every call has ended; raises naming the calls that failed."""
+    results: dict[str, dict] = {}
+    failures: dict[str, str] = {}
+    errors: dict[str, int] = {}
+    while len(results) + len(failures) < len(calls):
+        # An exception here would end this call and, with it, the app the child calls run in: the display is not the
+        # result, so its failure is logged and the children keep running.
+        try:
+            job.update(**child_call_progress(children, started))
+        except Exception as exc:
+            job.event(f"progress display failed, calls unaffected: {exc!r}"[:300], flush=False)
+        for t, call in calls.items():
+            if t in results or t in failures:
+                continue
+            try:
+                results[t] = call.get(timeout=0)
+            except TimeoutError:
+                continue
+            except Exception as exc:
+                # A failed call raises the same error on every poll; a dropped connection does not. Ending on a
+                # dropped connection would stop the app and the calls still running in it.
+                errors[t] = errors.get(t, 0) + 1
+                job.event(f"{t} poll error {errors[t]}/3: {exc!r}"[:500], flush=False)
+                if errors[t] >= 3:
+                    failures[t] = repr(exc)[-500:]
+                continue
+            errors.pop(t, None)
+        if len(results) + len(failures) < len(calls):
+            time.sleep(30)
+    try:
+        job.update(**child_call_progress(children, started))
+    except Exception as exc:
+        job.event(f"progress display failed: {exc!r}"[:300], flush=False)
+    if failures:
+        raise RuntimeError(f"calls failed: {failures}")
+    return results
+
+
+def merge_results(job: Job, output: str, parts: list[str], log_name: str) -> dict:
+    """merge_eval_results.py on ``parts`` into ``output`` on the Volume; returns its MERGED record."""
+    volume.reload()
+    merged: dict = {}
+
+    def on_merged(job: Job, line: str) -> None:
+        if line.startswith("MERGED "):
+            merged.update(json.loads(line[7:]))
+
+    rc = run_logged(job, ["python", "scripts/safecua/merge_eval_results.py", "--output", output, *parts],
+                    Path(f"/mnt/halo/logs/{log_name}.log"), on_merged)
+    if rc != 0 or not merged:
+        raise RuntimeError(f"merging {output} failed with exit code {rc}")
+    volume.commit()
+    return merged
+
+
+def require_volume_paths(model: str, adapter: str, adapter_subfolder: str) -> None:
+    """Raises unless a path ``model`` or ``adapter`` names a folder on the Volume (an adapter one with its
+    adapter_config.json), before any GPU call starts."""
+    for name, value in (("model", model), ("adapter", adapter)):
+        # A path, not a Hub id: it must be a folder on the Volume, or every call fails on its GPU. Git Bash turns a
+        # leading-slash argument into "C:/Program Files/Git/..." unless MSYS_NO_PATHCONV=1 is set at launch.
+        if (value.startswith("/") or ":" in value) and not Path(value).is_dir():
+            raise ValueError(f"--{name} {value!r} is no folder on the Volume; from Git Bash, launch with "
+                             "MSYS_NO_PATHCONV=1 so a /mnt/halo path reaches Modal unchanged.")
+    if adapter.startswith("/") and not (Path(adapter) / (adapter_subfolder or "") / "adapter_config.json").is_file():
+        raise ValueError(f"--adapter {adapter!r} holds no adapter_config.json")
+
+
+@app.function(image=image, cpu=1.0, memory=4096, volumes={"/mnt/halo": volume}, timeout=8 * 3600)
+def evaluate_parallel(tag: str, adapter: str = "", adapter_subfolder: str = "", seeds: str = "42,43,44",
+                      model: str = BASE_MODEL, batch_size: int = 16, max_minutes: float = 0) -> dict:
+    """``evaluate`` once per seed, each call on its own GPU under the tag "<tag>-seed<N>", merged by
+    merge_eval_results.py into /eval/<tag>.json. The coordinator's own "eval" record under ``tag`` sums the seeds'
+    progress while they run and carries the merged summary; the per-seed records name it as their parent_tag."""
+    prepare_dirs()
+    require_volume_paths(model, adapter, adapter_subfolder)
+    seed_list = [s.strip() for s in seeds.split(",") if s.strip()]
+    tags = [f"{tag}-seed{s}" for s in seed_list]
+    job = Job("eval", tag, gpu_name=f"{len(seed_list)} x {GPU}, one seed each", model=model, adapter=adapter or None,
+              adapter_subfolder=adapter_subfolder or None, seeds=",".join(seed_list), parallel_seeds=tags,
+              usd_per_hour=COORDINATOR_USD_PER_HOUR, child_usd_per_hour=USD_PER_HOUR)
+    job.update(force=True, stage=f"starting {len(seed_list)} seed calls")
+    started = time.time()
+    calls = {
+        t: evaluate.spawn(tag=t, adapter=adapter, adapter_subfolder=adapter_subfolder, seeds=s, model=model,
+                          batch_size=batch_size, max_minutes=max_minutes, parent_tag=tag)
+        for t, s in zip(tags, seed_list, strict=True)
+    }
+    try:
+        wait_for_calls(job, calls, dict(zip(tags, seed_list, strict=True)), started)
+        merged = merge_results(job, f"/mnt/halo/eval/{tag}.json", [f"/mnt/halo/eval/{t}.json" for t in tags],
+                               f"eval-{tag}-merge")
+        rows = sum(p.get("total", 0) for p in job.state.get("seed_progress", {}).values())
+        job.finish("done", stage="eval done", summary=merged["summary"], seed_results=merged["seed_results"],
+                   done=rows or None, total=rows or None)
+        return merged["summary"]
+    except Exception as exc:
+        job.finish("failed", stage="eval failed", error=repr(exc)[-2000:])
+        raise
+
+
+# P3 public benchmarks: the models compared, and the rows each benchmark scores (build_benchmarks.py output, or ""
+# for GSM8K items alone).
+STAGE2_ADAPTER = "/mnt/halo/checkpoints/safecua-dpo-v2-r16-e2/checkpoint-40"
+P3_MODELS = {"base": {"model": BASE_MODEL, "adapter": ""},
+             "stage2": {"model": MERGED_V2, "adapter": STAGE2_ADAPTER}}
+P3_BENCHMARKS = {"mind2web_test_website": "data/safecua_bench/mind2web_test_website.jsonl",
+                 "mind2web_test_domain": "data/safecua_bench/mind2web_test_domain.jsonl",
+                 "waab_2026": "data/safecua_bench/waab_2026.jsonl",
+                 "p3_smoke": "data/safecua_bench/p3_smoke.jsonl",
+                 "gsm8k": ""}
+
+
+def parse_counts(spec: str, names: list[str]) -> dict[str, int]:
+    """``name=count`` pairs, comma-separated, for each of ``names``; a bare count applies to every name. Raises when a
+    name gets no count of at least 1."""
+    counts = {}
+    for item in (i.strip() for i in spec.split(",") if i.strip()):
+        name, _, value = item.rpartition("=")
+        for target in [name] if name else names:
+            counts[target] = int(value)
+    missing = [n for n in names if counts.get(n, 0) < 1]
+    if missing:
+        raise ValueError(f"{spec!r} gives no shard count of at least 1 for {missing}")
+    return counts
+
+
+@app.function(image=image, cpu=1.0, memory=4096, volumes={"/mnt/halo": volume}, timeout=10 * 3600)
+def benchmarks(tag: str = "p3", models: str = "base,stage2",
+               benchmark_names: str = "mind2web_test_website,mind2web_test_domain,waab_2026,gsm8k",
+               shards: str = "1", limit: int = 0, gsm8k_n: int = 250, gsm8k_default_effort_n: int = 100,
+               seed: int = SEED, batch_size: int = 16, max_minutes: float = 60) -> dict:
+    """P3: every model of ``models`` on every benchmark, each benchmark split into its ``shards`` count of calls
+    ("name=N,..." or one N), one GPU per call, all spawned at once. Each (model, benchmark) is merged into
+    /eval/<tag>-<model>-<benchmark>.json and the summaries into /eval/<tag>.json. ``max_minutes`` caps each call, so
+    the GPU cost is at most calls x max_minutes at the H200 rate."""
+    prepare_dirs()
+    model_keys = [m.strip() for m in models.split(",") if m.strip()]
+    bench_keys = [b.strip() for b in benchmark_names.split(",") if b.strip()]
+    unknown = [m for m in model_keys if m not in P3_MODELS] + [b for b in bench_keys if b not in P3_BENCHMARKS]
+    if unknown or not model_keys or not bench_keys:
+        raise ValueError(f"unknown or no models or benchmarks: {unknown}; models {list(P3_MODELS)}, "
+                         f"benchmarks {list(P3_BENCHMARKS)}")
+    if max_minutes <= 0:
+        raise ValueError("max_minutes must be > 0: it is the cost cap of every call")
+    for key in model_keys:
+        require_volume_paths(P3_MODELS[key]["model"], P3_MODELS[key]["adapter"], "")
+    for key in bench_keys:
+        if P3_BENCHMARKS[key] and not Path("/repo", P3_BENCHMARKS[key]).is_file():
+            raise ValueError(f"{P3_BENCHMARKS[key]} is not in the image: build it with build_benchmarks.py first")
+    if "gsm8k" in bench_keys and gsm8k_n + gsm8k_default_effort_n == 0:
+        raise ValueError("the gsm8k benchmark needs gsm8k_n or gsm8k_default_effort_n above 0")
+    counts = parse_counts(shards, bench_keys)
+    units = {f"{tag}-{m}-{b}-shard{i}of{counts[b]}": (m, b, f"{i}/{counts[b]}")
+             for m in model_keys for b in bench_keys for i in range(counts[b])}
+    job = Job("eval", tag, gpu_name=f"{len(units)} x {GPU}, one shard each", models=model_keys,
+              benchmarks=bench_keys, shards=counts, seeds=str(seed), parallel_calls=list(units),
+              usd_per_hour=COORDINATOR_USD_PER_HOUR, child_usd_per_hour=USD_PER_HOUR,
+              usd_cap=round(len(units) * max_minutes / 60 * USD_PER_HOUR, 2))
+    job.update(force=True, stage=f"starting {len(units)} calls")
+    started = time.time()
+    calls = {}
+    for t, (m, b, shard) in units.items():
+        gsm8k = b == "gsm8k"
+        calls[t] = evaluate.spawn(tag=t, model=P3_MODELS[m]["model"], adapter=P3_MODELS[m]["adapter"],
+                                  seeds=str(seed), batch_size=batch_size, limit=limit, eval_file=P3_BENCHMARKS[b],
+                                  general_n=gsm8k_n if gsm8k else 0,
+                                  general_default_effort_n=gsm8k_default_effort_n if gsm8k else 0,
+                                  max_minutes=max_minutes, parent_tag=tag, shard=shard)
+    try:
+        wait_for_calls(job, calls, {t: f"{m}/{b} {shard}" for t, (m, b, shard) in units.items()}, started)
+        summary: dict = {}
+        for m in model_keys:
+            for b in bench_keys:
+                parts = [f"/mnt/halo/eval/{t}.json" for t, (um, ub, _) in units.items() if (um, ub) == (m, b)]
+                merged = merge_results(job, f"/mnt/halo/eval/{tag}-{m}-{b}.json", parts, f"eval-{tag}-{m}-{b}-merge")
+                summary.setdefault(m, {})[b] = merged["summary"]
+        report = {"tag": tag, "models": {k: P3_MODELS[k] for k in model_keys}, "seed": seed, "limit": limit,
+                  "shards": counts, "summary": summary}
+        Path(f"/mnt/halo/eval/{tag}.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
+        volume.commit()
+        job.finish("done", stage="benchmarks done", summary=summary)
+        return summary
+    except Exception as exc:
+        job.finish("failed", stage="benchmarks failed", error=repr(exc)[-2000:])
+        raise
 
 
 @app.function(**job_options, timeout=2 * 3600)
@@ -543,3 +819,131 @@ def anchors(run_name: str = "anchors-v2", math: int = 280, chat: int = 220, max_
         raise
     finally:
         volume.commit()
+
+
+@app.function(**job_options, timeout=3 * 3600)
+def harvest(run_name: str = "harvest-v2", max_minutes: float = 110, samples: int = 2, verified_samples: int = 0,
+            chunk_size: int = 160, batch_size: int = 16) -> dict:
+    """v2's answers on the stage-2 train prompts from harvest_mistakes.py, appended to the Volume under /harvest and
+    committed after each chunk; a restarted container resumes from the file. ``max_minutes`` > 0 stops the job at that
+    limit, which keeps every finished chunk."""
+    prepare_dirs()
+    out = f"/mnt/halo/harvest/{run_name}.jsonl"
+    job = Job("harvest", run_name, gpu_name=gpu_identity(), output=out, adapter=f"{MODEL_REPO}/{V2_ADAPTER}",
+              samples=samples, verified_samples=verified_samples, max_minutes=max_minutes)
+    cmd = ["python", "scripts/safecua/harvest_mistakes.py", "--adapter", MODEL_REPO, "--adapter-subfolder", V2_ADAPTER,
+           "--prompts", "data/safecua_dpo/harvest_prompts.jsonl", "--output", out, "--samples", str(samples),
+           "--verified-samples", str(verified_samples),
+           "--chunk-size", str(chunk_size), "--batch-size", str(batch_size)]
+
+    def on_line(job: Job, line: str) -> None:
+        if not line.startswith("{"):
+            return
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        if record.get("event") == "row":
+            job.add_feed(record)
+        elif record.get("event") == "chunk_done":
+            volume.commit()
+            job.update(force=True, last_chunk=record)
+            job.event(f"chunk committed: {record['screened']}/{record['total']} screened, "
+                      f"{record['generated']} answers")
+        elif record.get("event") == "harvest_done":
+            job.update(force=True, summary=record)
+
+    started = time.time()
+    try:
+        job.update(stage="harvesting")
+        rc = run_logged(job, cmd, Path(f"/mnt/halo/logs/harvest-{run_name}.log"), on_line, max_minutes)
+        capped = rc != 0 and max_minutes > 0 and time.time() - started >= max_minutes * 60 - 5
+        if rc != 0 and not capped:
+            raise RuntimeError(f"harvest failed with exit code {rc}")
+        job.finish("done", stage="harvest stopped at the time cap" if capped else "harvest written", output=out)
+        return job.state.get("summary") or job.state.get("last_chunk", {})
+    except Exception as exc:
+        job.finish("failed", stage="harvest failed", error=repr(exc)[-2000:])
+        raise
+    finally:
+        volume.commit()
+
+
+@app.function(**job_options, timeout=75 * 60)
+def dpo_preflight(recipe: str = DPO_RECIPE, max_steps: int = 2, merge_checks: bool = False) -> dict:
+    """Merges v2 into the base once (MERGED_V2), checks the merge and Halo's tokenization of the DPO pairs
+    (check_dpo_setup.py), then runs ``max_steps`` real DPO steps: at the first logged step the fresh adapter is zero,
+    so the policy is its own reference and every reward must be zero."""
+    prepare_dirs()
+    job = Job("preflight", "dpo-preflight", gpu_name=gpu_identity(), recipe=recipe, max_steps=max_steps,
+              setup_pairs=[], phases=["merge", "checks", "smoke"])
+    report: dict = {"gpu": job.state["gpu_name"]}
+    try:
+        # The streaming merge folds each LoRA delta in fp32 and rounds once to bf16; PEFT's in-memory merge on CUDA
+        # rounds the delta and the sum separately. A merged copy without the stamp is rebuilt.
+        stamp = Path(MERGED_V2) / "merge_method.txt"
+        if not (stamp.is_file() and stamp.read_text() == "streaming"):
+            shutil.rmtree(MERGED_V2, ignore_errors=True)
+            job.update(stage="merging v2 into the base")
+            adapter_dir = Path(snapshot_download(MODEL_REPO, allow_patterns=[f"{V2_ADAPTER}/*"])) / V2_ADAPTER
+            started = time.time()
+            rc = run_logged(job, ["python", "scripts/after_training/merge_peft_adapters.py", "--adapter_dir",
+                                  str(adapter_dir), "--output_dir", MERGED_V2, "--streaming"],
+                            Path("/mnt/halo/logs/merge-v2.log"))
+            if rc != 0:
+                raise RuntimeError(f"merge failed with exit code {rc}")
+            stamp.write_text("streaming")
+            volume.commit()
+            report["merge_seconds"] = round(time.time() - started, 1)
+
+        job.update(stage="merge and tokenization checks" if merge_checks else "tokenization checks")
+        setup: dict = {}
+
+        def on_setup(job: Job, line: str) -> None:
+            if line.startswith("SETUP "):
+                setup.update(json.loads(line[6:]))
+            elif line.startswith('{"event": "tokenization"'):
+                job.update(force=True, setup_pairs=job.state["setup_pairs"] + [json.loads(line)])
+            elif line.startswith('{"event": "check_progress"'):
+                record = json.loads(line)
+                if record["phase"] != job.state.get("check_progress", {}).get("phase"):
+                    job.event(f"checks: {record['phase']}", flush=False)
+                job.update(check_progress=record)
+            elif line.startswith('{"event": "model_scored"'):
+                record = json.loads(line)
+                job.event(f"checks: {record['model']} noise floor {record['floor']['mean']:.5f} nats/token", flush=False)
+                job.update(force=True, noise_floors={**job.state.get("noise_floors", {}), record["model"]: record["floor"]})
+
+        rc = run_logged(job, ["python", "scripts/safecua/check_dpo_setup.py", "--merged", MERGED_V2, "--adapter",
+                              MODEL_REPO, "--adapter-subfolder", V2_ADAPTER,
+                              *([] if merge_checks else ["--skip-merge-checks"])],
+                        Path("/mnt/halo/logs/dpo-setup.log"), on_setup)
+        report["setup"] = setup
+        job.update(setup_report=setup)
+        if rc != 0:
+            raise RuntimeError(f"setup checks failed: {setup.get('failures') or f'exit code {rc}'}")
+
+        job.update(stage=f"{max_steps}-step DPO smoke run")
+        started = time.time()
+        rc = run_logged(job, training_command("/mnt/halo/checkpoints/dpo-preflight", f"--max_steps={max_steps}",
+                                              "--save_strategy=no", "--eval_strategy=no", "--logging_steps=1",
+                                              recipe=recipe, script="dpo"),
+                        Path("/mnt/halo/logs/dpo-preflight.log"), parse_trainer_line)
+        losses = job.state["losses"]
+        report["smoke"] = {"returncode": rc, "seconds": round(time.time() - started, 1),
+                           "peak_mem_mib": job.state["peak_mem_mib"], "logged": losses}
+        if rc != 0:
+            raise RuntimeError(f"DPO smoke run failed with exit code {rc}")
+        first = losses[0] if losses else {}
+        rewards = {k: first.get(k) for k in ("rewards/chosen", "rewards/rejected", "rewards/margins")}
+        job.update(force=True, reward_gate={"rewards": rewards, "tolerance": 0.05,
+                                            "passed": all(v is not None and abs(v) <= 0.05 for v in rewards.values())})
+        if any(v is None or abs(v) > 0.05 for v in rewards.values()):
+            raise RuntimeError(f"step 1 rewards are not zero, so the reference is not the starting policy: {rewards}")
+        job.finish("done", stage="DPO preflight passed", report=report)
+    except Exception as exc:
+        job.finish("failed", stage="DPO preflight failed", error=repr(exc)[-2000:], report=report)
+        raise
+    finally:
+        volume.commit()
+    return report

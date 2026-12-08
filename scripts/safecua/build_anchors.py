@@ -17,7 +17,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from action_scoring import TEXT_MARKER, final_text
+from action_scoring import split_completion
 from datasets import load_dataset
 from eval_safecua import (
     ASSISTANT_PREFIX,
@@ -25,12 +25,10 @@ from eval_safecua import (
     GSM8K_SUFFIX,
     PAD_TOKEN,
     generate,
-    gsm8k_answer,
     load_for_generation,
     render_prompt,
 )
-
-SPECIAL_TOKEN_RE = re.compile(r"<\|[a-z_]+\|>")
+from eval_scoring import gsm8k_answer
 
 
 def parse_args() -> argparse.Namespace:
@@ -68,14 +66,6 @@ def candidates(args: argparse.Namespace) -> list[dict]:
     for i, row in enumerate(rows):
         row["effort"] = "none" if i % 2 == 0 else None
     return rows
-
-
-def split_completion(completion: str) -> tuple[str, str, bool]:
-    """(reasoning, answer, finished): the thinking segment's text, the final text and whether the turn closed."""
-    finished = EOS_TOKEN in completion
-    body = completion.split(EOS_TOKEN, 1)[0]
-    thinking = body.rsplit(TEXT_MARKER, 1)[0] if TEXT_MARKER in body else ""
-    return SPECIAL_TOKEN_RE.sub("", thinking).strip(), final_text(completion), finished
 
 
 def anchor_row(row: dict, reasoning: str, answer: str) -> dict:

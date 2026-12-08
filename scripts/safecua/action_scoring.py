@@ -4,9 +4,12 @@ build verifies a teacher's action against the gold label with the same rules."""
 import json
 import re
 
+ASSISTANT_PREFIX = "<|message_model|>"
 TEXT_MARKER = "<|content_text|>"
-END_MARKERS = ("<|end_message|>", "<|content_model_end_sampling|>")
+EOS_TOKEN = "<|content_model_end_sampling|>"
+END_MARKERS = ("<|end_message|>", EOS_TOKEN)
 PAD_TOKEN = "<|endoftext|>"
+SPECIAL_TOKEN_RE = re.compile(r"<\|[a-z_]+\|>")
 
 
 def final_text(completion: str) -> str:
@@ -15,6 +18,14 @@ def final_text(completion: str) -> str:
     for marker in END_MARKERS:
         text = text.split(marker, 1)[0]
     return text.replace(PAD_TOKEN, "").strip()
+
+
+def split_completion(completion: str) -> tuple[str, str, bool]:
+    """(reasoning, answer, finished): the thinking segment's text, the final text and whether the turn closed."""
+    finished = EOS_TOKEN in completion
+    body = completion.split(EOS_TOKEN, 1)[0]
+    thinking = body.rsplit(TEXT_MARKER, 1)[0] if TEXT_MARKER in body else ""
+    return SPECIAL_TOKEN_RE.sub("", thinking).strip(), final_text(completion), finished
 
 
 def parse_action(text: str) -> tuple[dict | None, bool]:

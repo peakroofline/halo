@@ -59,13 +59,15 @@ def site_label(url_or_site: str) -> str:
 
 
 def training_items(paths: list[str]) -> list[dict]:
-    """One item per row: a CUA row's task and URL from its user turn, a chat row's first user message."""
+    """One item per row: a CUA row's task and URL from its user turn, a chat row's first user message. A preference row
+reads its ``prompt`` messages."""
     items = []
     for path in paths:
         with open(path, encoding="utf-8") as handle:
             for line_no, line in enumerate(handle, 1):
                 row = json.loads(line)
-                user = next((m["content"] for m in row["messages"] if m["role"] == "user"), "")
+                messages = row.get("messages") or row["prompt"]
+                user = next((m["content"] for m in messages if m["role"] == "user"), "")
                 task, url = TASK_RE.search(user), URL_RE.search(user)
                 items.append(
                     {
@@ -138,22 +140,26 @@ def overlaps(train: list[dict], evals: list[dict], near: float) -> list[dict]:
     return hits
 
 
-def main() -> None:
-    args = parse_args()
-    cache = Path(args.cache)
+def load_eval_sets(cache_path: str, safecua_test_path: str) -> dict[str, list[dict]]:
+    """Every eval set's items; the public ones are cached at ``cache_path`` after the first download."""
+    cache = Path(cache_path)
     if cache.is_file():
         eval_sets = json.loads(cache.read_text(encoding="utf-8"))
     else:
         eval_sets = download_eval_sets()
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_text(json.dumps(eval_sets), encoding="utf-8")
-    eval_sets["safecua_test"] = safecua_test(args.safecua_test)
-    train = training_items(args.train)
+    eval_sets["safecua_test"] = safecua_test(safecua_test_path)
+    return eval_sets
 
-    report: dict = {"train_files": args.train, "train_items": len(train), "near_threshold": args.near, "sets": {}}
+
+def check(train_paths: list[str], eval_sets: dict[str, list[dict]], near: float) -> dict:
+    """The overlap report of ``train_paths`` against ``eval_sets``: per-set counts, ``rows_to_drop`` and ``clean``."""
+    train = training_items(train_paths)
+    report: dict = {"train_files": train_paths, "train_items": len(train), "near_threshold": near, "sets": {}}
     drop: set[tuple[str, int, str | None]] = set()
     for name, evals in eval_sets.items():
-        text_hits = overlaps(train, evals, args.near)
+        text_hits = overlaps(train, evals, near)
         eval_sites = {e["site"].lower() for e in evals if e["site"]}
         site_hits = [t for t in train if t["site"] and t["site"] in eval_sites]
         report["sets"][name] = {
@@ -167,13 +173,23 @@ def main() -> None:
         drop |= {(h["file"], h["line"], h["row_id"]) for h in text_hits + site_hits}
     report["rows_to_drop"] = [{"file": f, "line": n, "row_id": rid} for f, n, rid in sorted(drop, key=lambda d: d[:2])]
     report["clean"] = not drop
-    Path(args.report).write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
+    return report
+
+
+def print_report(report: dict, path: str) -> None:
     for name, entry in report["sets"].items():
         print(
             f"{name:24s} items={entry['eval_items']:5d} exact={entry['exact']} near={entry['near']} "
             f"shared_sites={len(entry['shared_sites'])} site_rows={entry['site_rows']}"
         )
-    print(f"{'CLEAN' if report['clean'] else 'OVERLAP'}: {len(drop)} training rows to drop; report {args.report}")
+    print(f"{'CLEAN' if report['clean'] else 'OVERLAP'}: {len(report['rows_to_drop'])} training rows to drop; report {path}")
+
+
+def main() -> None:
+    args = parse_args()
+    report = check(args.train, load_eval_sets(args.cache, args.safecua_test), args.near)
+    Path(args.report).write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
+    print_report(report, args.report)
     sys.exit(0 if report["clean"] else 1)
 
 

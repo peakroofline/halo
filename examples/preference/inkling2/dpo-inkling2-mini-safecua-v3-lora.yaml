@@ -8,6 +8,10 @@
 #   - LoRA on the same 288 modules as SFT A (attention, the attention output gate, the loop message gates), r 16.
 #   - Loss: sigmoid DPO plus the SFT term on chosen at weight 0.25, so the SFT term does not drown out the margin.
 #   - max_length 8192: every pair fits (build_v3.py dpo-pairs drops longer ones), so nothing is truncated.
+# dpo_v3 as trained (HF dataset commit 04146781): 79 train and 8 test pairs, longest 6,979 tokens; 54 RL, 18 safety and
+# 16 scroll pairs before the audit. White Circle audit (build_v3.py dpo-audit): 176 calls, 0 errors; chosen passed
+# 87 of 88 (the flagged pair is dropped); 1 of 9 unsafe rejected actions flagged. Picked: E2 (checkpoint-20), eval
+# margin 0.102 and accuracy 7/8 against E1's 0.022 and 5/8.
 # The merged path exists only on the Modal volume; modal_jobs.py::dpo_preflight writes it.
 # Launch (in the Halo image, from the repository root):
 #   python scripts/training/preference/dpo.py examples/preference/inkling2/dpo-inkling2-mini-safecua-v3-lora.yaml \
@@ -49,13 +53,13 @@ gradient_checkpointing_kwargs:
 learning_rate: 5.0e-05  # a fresh rank-16 LoRA, as in Stage 2
 lr_scheduler_type: cosine
 warmup_steps: 0.1  # below 1 it is a fraction of the run
-num_train_epochs: 1.0
+num_train_epochs: 2.0  # 10 steps each on 79 pairs; save_steps 0.5 keeps the E1 and E2 adapters
 seed: 42
 
 # --- Checkpointing & eval ---
 output_dir: checkpoints/inkling2-mini-safecua-dpo-v3-lora
 save_strategy: steps
-save_steps: 0.5  # below 1 it is a fraction of the run: a mid-run and a final adapter
+save_steps: 0.5  # below 1 it is a fraction of the run: the E1 and E2 adapters
 save_total_limit: 2
 save_only_model: true
 eval_strategy: steps

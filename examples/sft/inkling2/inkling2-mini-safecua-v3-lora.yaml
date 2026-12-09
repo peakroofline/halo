@@ -1,0 +1,56 @@
+# SafeCUA v3: Inkling-2-Mini LoRA SFT on one H200 (141 GB), EP1, for the ft-inkling track.
+# Starts from inkling2-mini-safecua-v2-lora.yaml. Changes:
+#   - data: dudesurfin/safecua-dataset, config "sft_v3", built by scripts/safecua/build_v3.py: every overlap-clean
+#     Mind2Web train step outside the dev sites and RL tasks, each answered by its gold action after DeepSeek-V4-Pro
+#     reasoning (a blind trace where the teacher matched the label, else a gold-shown trace that passed the leak and
+#     grounding checks), rare element kinds repeated once, the v2 safety rows, paired off-viewport scroll twins, the
+#     Inkling-2-Mini anchors and UltraChat.
+#   - LoRA r=32, alpha 32, on the text attention linears plus the attention output gate and the looped layers' message gates:
+#     288 adapted modules. One regex string, so no target is routed to expert LoRA.
+# Launch (in the Halo image, from the repository root):
+#   python scripts/training/sft.py examples/sft/inkling2/inkling2-mini-safecua-v3-lora.yaml --report_to=none --seed=42
+
+# --- Model ---
+model_name_or_path: thinkingmachines/Inkling-2-Mini
+pad_token: "<|endoftext|>"
+moe_balancing: none
+
+# --- LoRA (text tower attention, attention output gate, loop message gates) ---
+use_peft: true
+lora_r: 32
+lora_alpha: 32  # 1.0x scaling: the loop message gates feed tanh
+lora_dropout: 0.0
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear|self_attn\.o_proj\.gate_proj|(.*\.)?[a-z]+_message_gate\.(down_proj|forget_gate_proj|message_gate_proj))'
+
+# --- Dataset ---
+dataset:
+- dudesurfin/safecua-dataset:sft_v3
+conversation_field: messages
+reasoning_effort_field: reasoning_effort
+assistant_message_template: "<|message_model|>"
+train_on_completions_only: true
+dataset_num_proc: 8
+
+# --- Sequence ---
+packing: true
+max_length: 10240
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+# --- Optimizer & LR ---
+learning_rate: 1.0e-04
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 0.05  # below 1 it is a fraction of the run
+num_train_epochs: 2.0
+seed: 42
+
+# --- Checkpointing & eval ---
+output_dir: checkpoints/inkling2-mini-safecua-v3-lora
+save_strategy: epoch
+save_total_limit: 2
+eval_strategy: epoch
+logging_steps: 5

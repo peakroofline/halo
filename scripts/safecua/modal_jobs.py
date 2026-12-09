@@ -20,6 +20,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -30,6 +31,9 @@ from huggingface_hub import HfApi, snapshot_download
 
 # The container imports this file from /root, where the checkout is mounted at /repo instead.
 REPO_ROOT = Path(__file__).resolve().parents[2] if modal.is_local() else Path("/repo")
+if not modal.is_local():
+    # The image's own Halo sits ahead of PYTHONPATH in the container, so in-process checks would test a stale copy.
+    sys.path.insert(0, str(REPO_ROOT))
 RECIPE = "examples/sft/inkling2/inkling2-mini-safecua-lora.yaml"
 DPO_RECIPE = "examples/preference/inkling2/dpo-inkling2-mini-safecua-v2-lora.yaml"
 TRAINING_SCRIPTS = {"sft": "scripts/training/sft.py", "dpo": "scripts/training/preference/dpo.py"}
@@ -73,9 +77,10 @@ BENCH_DIR = REPO_ROOT / "data" / "safecua_bench"
 if BENCH_DIR.is_dir():
     image = image.add_local_dir(BENCH_DIR, "/repo/data/safecua_bench")
 # The harvest's train prompts from build_dpo_v2.py prompts, local and git-ignored like the benchmark rows.
-HARVEST_PROMPTS = REPO_ROOT / "data" / "safecua_dpo" / "harvest_prompts.jsonl"
-if HARVEST_PROMPTS.is_file():
-    image = image.add_local_file(HARVEST_PROMPTS, "/repo/data/safecua_dpo/harvest_prompts.jsonl")
+HARVEST_PROMPTS = ("data/safecua_dpo/harvest_prompts.jsonl", "data/safecua_v3/harvest_prompts.jsonl")
+for _prompts in HARVEST_PROMPTS:
+    if (REPO_ROOT / _prompts).is_file():
+        image = image.add_local_file(REPO_ROOT / _prompts, f"/repo/{_prompts}")
 volume = modal.Volume.from_name("halo-runs", create_if_missing=True, version=2)
 telemetry = modal.Dict.from_name("safecua-telemetry", create_if_missing=True)
 job_options = dict(
@@ -291,9 +296,10 @@ def check_data_and_masking(recipe_path: str = RECIPE) -> dict:
     dataset_repo, dataset_config = recipe["dataset"][0].split(":")
     splits = load_dataset(dataset_repo, dataset_config)
     report = {"rows": {name: len(split) for name, split in splits.items()}, "columns": splits["train"].column_names}
-    efforts = {name: sorted(set(split["reasoning_effort"])) for name, split in splits.items()}
-    if efforts != {"train": ["none"], "test": ["none"]}:
-        raise RuntimeError(f"reasoning_effort must be 'none' on every row, found {efforts}")
+    # A null effort is a default-effort anchor row: the template then renders the model's default thinking level.
+    efforts = {name: set(split["reasoning_effort"]) for name, split in splits.items()}
+    if not efforts["train"] <= {"none", None} or efforts["test"] != {"none"}:
+        raise RuntimeError(f"reasoning_effort must be 'none' (or null on train anchors), found {efforts}")
 
     tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL)
     tokenizer.pad_token = recipe["pad_token"]
@@ -342,9 +348,11 @@ def check_data_and_masking(recipe_path: str = RECIPE) -> dict:
 
 
 @app.function(**job_options, timeout=75 * 60)
-def preflight(probe_rows: int = 16, recipe: str = RECIPE) -> dict:
+def preflight(probe_rows: int = 16, recipe: str = RECIPE, expected_lora_modules: int = 0) -> dict:
     """Checks the GPU, the data and the masking, runs 3 real SFT steps, then times the eval on probe_rows rows at
-    batch size 1 and 8 (greedy, so the two can be compared)."""
+    batch size 1 and 8 (greedy, so the two can be compared). With ``expected_lora_modules`` > 0 the smoke run saves
+    its adapter, which must hold that many adapted modules and merge with merge_peft_adapters.py --streaming, and the
+    eval probe loads it and must attach as many."""
     prepare_dirs()
     job = Job("preflight", "preflight", gpu_name=gpu_identity())
     report = {"gpu": job.state["gpu_name"]}
@@ -355,14 +363,36 @@ def preflight(probe_rows: int = 16, recipe: str = RECIPE) -> dict:
 
         job.update(stage="3-step SFT smoke run")
         started = time.time()
-        rc = run_logged(job, training_command("/mnt/halo/checkpoints/preflight-smoke", "--max_steps=3",
-                                         "--save_strategy=no", "--eval_strategy=no", "--logging_steps=1",
-                                         recipe=recipe),
+        smoke_dir = "/mnt/halo/checkpoints/preflight-smoke"
+        shutil.rmtree(smoke_dir, ignore_errors=True)
+        save = ["--save_strategy=steps", "--save_steps=3"] if expected_lora_modules else ["--save_strategy=no"]
+        rc = run_logged(job, training_command(smoke_dir, "--max_steps=3", *save, "--eval_strategy=no",
+                                              "--logging_steps=1", recipe=recipe),
                         Path("/mnt/halo/logs/preflight-smoke.log"), parse_trainer_line)
         report["smoke"] = {"returncode": rc, "seconds": round(time.time() - started, 1),
                            "peak_mem_mib": job.state["peak_mem_mib"], "losses": job.state["losses"]}
         if rc != 0:
             raise RuntimeError(f"SFT smoke run failed with exit code {rc}")
+        probe_adapter = []
+        if expected_lora_modules:
+            adapter_dir = Path(smoke_dir, "checkpoint-3")
+            report["saved_lora_modules"] = saved_lora_modules(adapter_dir)
+            if report["saved_lora_modules"] != expected_lora_modules:
+                raise RuntimeError(f"the smoke adapter adapts {report['saved_lora_modules']} modules, "
+                                   f"expected {expected_lora_modules}: check lora_target_modules")
+            probe_adapter = ["--adapter", str(adapter_dir)]
+            job.update(stage="streaming merge of the smoke adapter")
+            merged_dir = "/mnt/halo/merged/preflight-smoke"
+            started = time.time()
+            rc = run_logged(job, ["python", "scripts/after_training/merge_peft_adapters.py", "--adapter_dir",
+                                  str(adapter_dir), "--output_dir", merged_dir, "--streaming"],
+                            Path("/mnt/halo/logs/preflight-merge.log"))
+            report["streaming_merge"] = {"returncode": rc, "seconds": round(time.time() - started, 1)}
+            shutil.rmtree(merged_dir, ignore_errors=True)
+            if rc != 0:
+                raise RuntimeError(
+                    f"merge_peft_adapters.py --streaming failed on the smoke adapter with exit code {rc}"
+                )
 
         report["eval_probe"] = {}
         for batch_size in (1, 8):
@@ -372,11 +402,14 @@ def preflight(probe_rows: int = 16, recipe: str = RECIPE) -> dict:
             rc = run_logged(job, ["python", "scripts/safecua/eval_safecua.py", "--limit", str(probe_rows),
                                   "--general-n", "4", "--general-default-effort-n", "2", "--seeds", str(SEED),
                                   "--temperature", "0",
-                                  "--batch-size", str(batch_size), "--output-json", out],
+                                  "--batch-size", str(batch_size), "--output-json", out, *probe_adapter],
                             Path(f"/mnt/halo/logs/probe-bs{batch_size}.log"), parse_eval_line)
             if rc != 0:
                 raise RuntimeError(f"eval probe at batch size {batch_size} failed with exit code {rc}")
             result = json.loads(Path(out).read_text())
+            if expected_lora_modules and result["lora_modules"] != expected_lora_modules:
+                raise RuntimeError(f"eval_safecua.py attached {result['lora_modules']} LoRA modules from the smoke "
+                                   f"adapter, expected {expected_lora_modules}")
             run = result["runs"][0]
             report["eval_probe"][batch_size] = {"wall_seconds": round(time.time() - started, 1),
                                                 "load_seconds": result["load_seconds"], "seconds": run["seconds"],
@@ -392,6 +425,14 @@ def preflight(probe_rows: int = 16, recipe: str = RECIPE) -> dict:
     finally:
         volume.commit()
     return report
+
+
+def saved_lora_modules(adapter_dir: Path) -> int:
+    """The number of modules a saved PEFT adapter adapts: distinct key prefixes before ``.lora_A``."""
+    from safetensors import safe_open  # noqa: PLC0415 - in the image only, like check_data_and_masking's imports
+
+    with safe_open(str(adapter_dir / "adapter_model.safetensors"), "pt") as handle:
+        return len({key.split(".lora_A", 1)[0] for key in handle.keys() if ".lora_A" in key})  # noqa: SIM118 - safe_open is not iterable
 
 
 def _without_completions(report: dict) -> dict:
@@ -823,17 +864,18 @@ def anchors(run_name: str = "anchors-v2", math: int = 280, chat: int = 220, max_
 
 @app.function(**job_options, timeout=3 * 3600)
 def harvest(run_name: str = "harvest-v2", max_minutes: float = 110, samples: int = 2, verified_samples: int = 0,
-            chunk_size: int = 160, batch_size: int = 16) -> dict:
+            chunk_size: int = 160, batch_size: int = 16, adapter_subfolder: str = V2_ADAPTER,
+            prompts: str = HARVEST_PROMPTS[0], max_new_tokens: int = 320) -> dict:
     """v2's answers on the stage-2 train prompts from harvest_mistakes.py, appended to the Volume under /harvest and
     committed after each chunk; a restarted container resumes from the file. ``max_minutes`` > 0 stops the job at that
     limit, which keeps every finished chunk."""
     prepare_dirs()
     out = f"/mnt/halo/harvest/{run_name}.jsonl"
-    job = Job("harvest", run_name, gpu_name=gpu_identity(), output=out, adapter=f"{MODEL_REPO}/{V2_ADAPTER}",
-              samples=samples, verified_samples=verified_samples, max_minutes=max_minutes)
-    cmd = ["python", "scripts/safecua/harvest_mistakes.py", "--adapter", MODEL_REPO, "--adapter-subfolder", V2_ADAPTER,
-           "--prompts", "data/safecua_dpo/harvest_prompts.jsonl", "--output", out, "--samples", str(samples),
-           "--verified-samples", str(verified_samples),
+    job = Job("harvest", run_name, gpu_name=gpu_identity(), output=out, adapter=f"{MODEL_REPO}/{adapter_subfolder}",
+              samples=samples, verified_samples=verified_samples, max_minutes=max_minutes, prompts=prompts)
+    cmd = ["python", "scripts/safecua/harvest_mistakes.py", "--adapter", MODEL_REPO, "--adapter-subfolder",
+           adapter_subfolder, "--prompts", prompts, "--output", out, "--samples", str(samples),
+           "--verified-samples", str(verified_samples), "--max-new-tokens", str(max_new_tokens),
            "--chunk-size", str(chunk_size), "--batch-size", str(batch_size)]
 
     def on_line(job: Job, line: str) -> None:
@@ -870,10 +912,13 @@ def harvest(run_name: str = "harvest-v2", max_minutes: float = 110, samples: int
 
 
 @app.function(**job_options, timeout=75 * 60)
-def dpo_preflight(recipe: str = DPO_RECIPE, max_steps: int = 2, merge_checks: bool = False) -> dict:
-    """Merges v2 into the base once (MERGED_V2), checks the merge and Halo's tokenization of the DPO pairs
-    (check_dpo_setup.py), then runs ``max_steps`` real DPO steps: at the first logged step the fresh adapter is zero,
-    so the policy is its own reference and every reward must be zero."""
+def dpo_preflight(recipe: str = DPO_RECIPE, max_steps: int = 2, merge_checks: bool = False,
+                  merged_dir: str = MERGED_V2, adapter_subfolder: str = V2_ADAPTER,
+                  dataset: str = "dudesurfin/safecua-dataset:dpo_v2",
+                  prompts: str = HARVEST_PROMPTS[0]) -> dict:
+    """Merges the SFT adapter ``adapter_subfolder`` into the base once (``merged_dir``), checks the merge and Halo's
+    tokenization of the DPO pairs (check_dpo_setup.py), then runs ``max_steps`` real DPO steps: at the first logged
+    step the fresh adapter is zero, so the policy is its own reference and every reward must be zero."""
     prepare_dirs()
     job = Job("preflight", "dpo-preflight", gpu_name=gpu_identity(), recipe=recipe, max_steps=max_steps,
               setup_pairs=[], phases=["merge", "checks", "smoke"])
@@ -881,15 +926,16 @@ def dpo_preflight(recipe: str = DPO_RECIPE, max_steps: int = 2, merge_checks: bo
     try:
         # The streaming merge folds each LoRA delta in fp32 and rounds once to bf16; PEFT's in-memory merge on CUDA
         # rounds the delta and the sum separately. A merged copy without the stamp is rebuilt.
-        stamp = Path(MERGED_V2) / "merge_method.txt"
+        stamp = Path(merged_dir) / "merge_method.txt"
         if not (stamp.is_file() and stamp.read_text() == "streaming"):
-            shutil.rmtree(MERGED_V2, ignore_errors=True)
-            job.update(stage="merging v2 into the base")
-            adapter_dir = Path(snapshot_download(MODEL_REPO, allow_patterns=[f"{V2_ADAPTER}/*"])) / V2_ADAPTER
+            shutil.rmtree(merged_dir, ignore_errors=True)
+            job.update(stage=f"merging {adapter_subfolder} into the base")
+            snapshot = Path(snapshot_download(MODEL_REPO, allow_patterns=[f"{adapter_subfolder}/*"]))
+            adapter_dir = snapshot / adapter_subfolder
             started = time.time()
             rc = run_logged(job, ["python", "scripts/after_training/merge_peft_adapters.py", "--adapter_dir",
-                                  str(adapter_dir), "--output_dir", MERGED_V2, "--streaming"],
-                            Path("/mnt/halo/logs/merge-v2.log"))
+                                  str(adapter_dir), "--output_dir", merged_dir, "--streaming"],
+                            Path(f"/mnt/halo/logs/merge-{Path(merged_dir).name}.log"))
             if rc != 0:
                 raise RuntimeError(f"merge failed with exit code {rc}")
             stamp.write_text("streaming")
@@ -914,9 +960,9 @@ def dpo_preflight(recipe: str = DPO_RECIPE, max_steps: int = 2, merge_checks: bo
                 job.event(f"checks: {record['model']} noise floor {record['floor']['mean']:.5f} nats/token", flush=False)
                 job.update(force=True, noise_floors={**job.state.get("noise_floors", {}), record["model"]: record["floor"]})
 
-        rc = run_logged(job, ["python", "scripts/safecua/check_dpo_setup.py", "--merged", MERGED_V2, "--adapter",
-                              MODEL_REPO, "--adapter-subfolder", V2_ADAPTER,
-                              *([] if merge_checks else ["--skip-merge-checks"])],
+        rc = run_logged(job, ["python", "scripts/safecua/check_dpo_setup.py", "--merged", merged_dir, "--adapter",
+                              MODEL_REPO, "--adapter-subfolder", adapter_subfolder, "--dataset", dataset,
+                              "--prompts", prompts, *([] if merge_checks else ["--skip-merge-checks"])],
                         Path("/mnt/halo/logs/dpo-setup.log"), on_setup)
         report["setup"] = setup
         job.update(setup_report=setup)

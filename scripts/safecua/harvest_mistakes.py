@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """v2's own answers on SafeCUA train prompts, scored against gold, for preference pairs. A screen pass answers every
-prompt once at the eval's settings; each prompt it gets wrong then takes sampled answers, which supply the correct
+prompt once at the eval's settings; each prompt it gets wrong (or marked ``explore_always``) then takes sampled answers, which supply the correct
 side of a pair where v2 can reach it: ``--samples`` on a row with no verified teacher answer, ``--verified-samples`` on
 one with, whose teacher answer can serve as the correct side instead. Prompts run in chunks, screen then explore, in the order of the
 prompts file, and every answer is appended to the output as it lands: a time cap keeps whole chunks, and a restart
@@ -146,11 +146,15 @@ def main() -> None:
                 **gen,
             )
 
-        wrong = [r for r in chunk if not screened[r["row_id"]] and r["row_id"] not in explored]
+        # A row's own "samples" overrides the flags; an "explore_always" row samples even when the screen was right,
+        # for pairs whose rejected side is a wrong answer the model only gives when sampled.
+        wrong = [
+            r for r in chunk if (not screened[r["row_id"]] or r.get("explore_always")) and r["row_id"] not in explored
+        ]
         jobs = [
             (r, i)
             for r in wrong
-            for i in range(1, (args.verified_samples if r["origin"] == "kept" else args.samples) + 1)
+            for i in range(1, r.get("samples", args.verified_samples if r["origin"] == "kept" else args.samples) + 1)
         ]
         left = Counter(r["row_id"] for r, _ in jobs)
 

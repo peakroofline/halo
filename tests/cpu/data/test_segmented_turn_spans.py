@@ -7,6 +7,7 @@ reply keep the spans they had. gpt-oss under ``<|start|>assistant`` closes its a
 
 import pytest
 
+from halo.data.collators.packing import DataCollatorForCompletionOnlyLMWithPacking
 from halo.data.collators.padded import DataCollatorForCompletionOnlyLM
 from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
@@ -17,7 +18,7 @@ from halo.data.completion_spans import (
     resolve_completion_spans,
     resolve_span_bounds,
 )
-from tests.common.models import GPT_OSS_20B
+from tests.common.models import GPT_OSS_20B, INKLING_2_MINI
 from tests.common.repo import REPO_ROOT
 from tests.common.tiny_models import word_level_tokenizer
 from tests.common.tokenizers import load_cached_tokenizer, resolve_cached_eos_token_ids
@@ -189,6 +190,30 @@ def test_gpt_oss_trains_the_last_turns_analysis_under_the_turn_marker():
         assert collator.span_bounds.segment_closer == closer
         labels = collator([{"input_ids": ids}])["labels"][0].tolist()
         assert trained_pieces(tokenizer, ids, labels) == trained, marker
+
+
+def test_inkling_packs_the_thinking_message_with_its_answer():
+    """Inkling 2 writes a reply's reasoning as a ``<|content_thinking|>`` message of its own, closed by
+    ``<|end_message|>``, then the answer under the same marker, and only ``<|content_model_end_sampling|>`` ends the
+    turn: in a packed row each document trains both messages, at effort none too."""
+    tokenizer = load_cached_tokenizer(INKLING_2_MINI)
+    tokenizer.pad_token = "<|endoftext|>"
+    eos = resolve_cached_eos_token_ids(INKLING_2_MINI, tokenizer)
+    conversation = [
+        {"role": "system", "content": "Act on the page."},
+        {"role": "user", "content": "Open the pricing page."},
+        {"role": "assistant", "content": "Click Pricing.", "reasoning_content": "Pricing is a top link."},
+    ]
+    text = tokenizer.apply_chat_template(conversation, tokenize=False, reasoning_effort="none")
+    ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+    collator = DataCollatorForCompletionOnlyLMWithPacking("<|message_model|>", tokenizer, eos_token_ids=eos)
+    assert collator.span_bounds.segment_closer == tokenizer.convert_tokens_to_ids("<|end_message|>")
+    labels = collator([{"input_ids": ids + ids, "seq_lengths": [len(ids), len(ids)]}])["labels"][0].tolist()
+    turn = (
+        "<|message_model|><|content_thinking|>Pricing is a top link.<|end_message|>"
+        "<|message_model|><|content_text|>Click Pricing.<|end_message|><|content_model_end_sampling|>"
+    )
+    assert trained_pieces(tokenizer, ids + ids, labels) == [turn, turn]
 
 
 if __name__ == "__main__":

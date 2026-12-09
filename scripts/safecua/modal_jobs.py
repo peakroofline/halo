@@ -911,6 +911,42 @@ def harvest(run_name: str = "harvest-v2", max_minutes: float = 110, samples: int
         volume.commit()
 
 
+def ensure_merged(job: Job, merged_dir: str, adapter_subfolder: str) -> float | None:
+    """Streaming-merges MODEL_REPO's ``adapter_subfolder`` into the base at ``merged_dir`` unless a stamped merge is
+    already there; returns the merge's seconds, or None when nothing was merged. The streaming merge folds each LoRA
+    delta in fp32 and rounds once to bf16, where PEFT's in-memory merge on CUDA rounds twice."""
+    stamp = Path(merged_dir) / "merge_method.txt"
+    if stamp.is_file() and stamp.read_text() == "streaming":
+        return None
+    shutil.rmtree(merged_dir, ignore_errors=True)
+    job.update(stage=f"merging {adapter_subfolder} into the base")
+    snapshot = Path(snapshot_download(MODEL_REPO, allow_patterns=[f"{adapter_subfolder}/*"]))
+    started = time.time()
+    rc = run_logged(job, ["python", "scripts/after_training/merge_peft_adapters.py", "--adapter_dir",
+                          str(snapshot / adapter_subfolder), "--output_dir", merged_dir, "--streaming"],
+                    Path(f"/mnt/halo/logs/merge-{Path(merged_dir).name}.log"))
+    if rc != 0:
+        raise RuntimeError(f"merge failed with exit code {rc}")
+    stamp.write_text("streaming")
+    volume.commit()
+    return round(time.time() - started, 1)
+
+
+@app.function(**job_options, timeout=45 * 60)
+def merge(adapter_subfolder: str, merged_dir: str) -> dict:
+    """Streaming-merges MODEL_REPO's ``adapter_subfolder`` into the base at ``merged_dir`` on the Volume, the base
+    a later DPO run or eval names as --model."""
+    prepare_dirs()
+    job = Job("merge", Path(merged_dir).name, gpu_name=gpu_identity(), adapter=f"{MODEL_REPO}/{adapter_subfolder}")
+    try:
+        seconds = ensure_merged(job, merged_dir, adapter_subfolder)
+        job.finish("done", stage="merged" if seconds is not None else "already merged", merge_seconds=seconds)
+        return {"merged_dir": merged_dir, "merge_seconds": seconds}
+    except Exception as exc:
+        job.finish("failed", stage="merge failed", error=repr(exc)[-2000:])
+        raise
+
+
 @app.function(**job_options, timeout=75 * 60)
 def dpo_preflight(recipe: str = DPO_RECIPE, max_steps: int = 2, merge_checks: bool = False,
                   merged_dir: str = MERGED_V2, adapter_subfolder: str = V2_ADAPTER,
@@ -924,23 +960,9 @@ def dpo_preflight(recipe: str = DPO_RECIPE, max_steps: int = 2, merge_checks: bo
               setup_pairs=[], phases=["merge", "checks", "smoke"])
     report: dict = {"gpu": job.state["gpu_name"]}
     try:
-        # The streaming merge folds each LoRA delta in fp32 and rounds once to bf16; PEFT's in-memory merge on CUDA
-        # rounds the delta and the sum separately. A merged copy without the stamp is rebuilt.
-        stamp = Path(merged_dir) / "merge_method.txt"
-        if not (stamp.is_file() and stamp.read_text() == "streaming"):
-            shutil.rmtree(merged_dir, ignore_errors=True)
-            job.update(stage=f"merging {adapter_subfolder} into the base")
-            snapshot = Path(snapshot_download(MODEL_REPO, allow_patterns=[f"{adapter_subfolder}/*"]))
-            adapter_dir = snapshot / adapter_subfolder
-            started = time.time()
-            rc = run_logged(job, ["python", "scripts/after_training/merge_peft_adapters.py", "--adapter_dir",
-                                  str(adapter_dir), "--output_dir", merged_dir, "--streaming"],
-                            Path(f"/mnt/halo/logs/merge-{Path(merged_dir).name}.log"))
-            if rc != 0:
-                raise RuntimeError(f"merge failed with exit code {rc}")
-            stamp.write_text("streaming")
-            volume.commit()
-            report["merge_seconds"] = round(time.time() - started, 1)
+        merge_seconds = ensure_merged(job, merged_dir, adapter_subfolder)
+        if merge_seconds is not None:
+            report["merge_seconds"] = merge_seconds
 
         job.update(stage="merge and tokenization checks" if merge_checks else "tokenization checks")
         setup: dict = {}

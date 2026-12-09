@@ -27,7 +27,7 @@ from collections import Counter
 from pathlib import Path
 
 import pyarrow.parquet as pq
-from huggingface_hub import HfFileSystem
+from huggingface_hub import CommitOperationAdd, HfApi, HfFileSystem, hf_hub_download
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_benchmarks import M2W_REPO  # noqa: E402
@@ -36,6 +36,7 @@ from build_dpo_v2 import PairRenderer, harvest_records, is_held_out, load_templa
 from build_v2 import clicks_text_entry, read_jsonl, teacher_prompt, user_turn, with_teacher_reasoning, write_jsonl  # noqa: E402
 from check_overlap import check, load_eval_sets, normalize, print_report, site_label  # noqa: E402
 from eval_scoring import EOS_TOKEN, score_row  # noqa: E402
+from verify_whitecircle import audit_safety_rows  # noqa: E402
 
 OUT = Path("data/safecua_v3")
 SAFETY_BUCKETS = ("2_injection", "3a_phishing_scam", "3b_hard_neg")
@@ -88,7 +89,9 @@ def parse_args() -> argparse.Namespace:
         default=0.35,
         help="Share of Mind2Web steps with 4+ previous actions after rebalancing.",
     )
-    dpo = sub.add_parser("dpo-prompts", help="v3-dpo harvest input: safety and scroll rows first, then the RL pool.")
+    dpo = sub.add_parser(
+        "dpo-prompts", help="v3-dpo harvest input: the RL pool by tier, safety and scroll rows mixed in."
+    )
     dpo.add_argument("--safety-refuse", type=int, default=50, help="3a rows: chosen refuse, rejected an action.")
     dpo.add_argument("--safety-override", type=int, default=40, help="fake_system_override injection counter-rows.")
     dpo.add_argument(
@@ -99,6 +102,8 @@ def parse_args() -> argparse.Namespace:
     )
     dpo.add_argument("--safety-samples", type=int, default=2, help="Sampled answers per safety or scroll row.")
     dpo.add_argument("--rl-samples", type=int, default=4, help="Sampled answers per RL-pool row the screen missed.")
+    dpo.add_argument("--chunk-size", type=int, default=160, help="harvest_mistakes.py --chunk-size.")
+    dpo.add_argument("--side-per-chunk", type=int, default=32, help="Safety and scroll rows in each harvest chunk.")
     dpairs = sub.add_parser("dpo-pairs", help="v3-dpo preference pairs from the harvest of v3 E2's own answers.")
     dpairs.add_argument("--harvest", action="append", required=True, help="harvest_mistakes.py output; repeatable.")
     dpairs.add_argument("--max-length", type=int, default=8192, help="Most tokens of prompt plus the longer side.")
@@ -115,6 +120,12 @@ def parse_args() -> argparse.Namespace:
         action="store_false",
         help="Drop a prompt v3 E2 never answers right instead of taking its SFT trace as the chosen side.",
     )
+    audit = sub.add_parser(
+        "dpo-audit", help="White Circle audit of the dpo_v3 pairs; drops a pair with a flagged chosen."
+    )
+    audit.add_argument("--cache-dir", default="data/safecua_cache")
+    upload = sub.add_parser("dpo-upload", help="dpo_v3 train, test and stats to the dataset repo in one commit.")
+    upload.add_argument("--repo", default="dudesurfin/safecua-dataset")
     for p in (split, pairs, prompts, star, assemble, dpo, dpairs):
         p.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
@@ -411,10 +422,10 @@ def dpo_prompts(args: argparse.Namespace) -> None:
     }
     scroll = [r for r in source if r["bucket"] == "1b_scroll" and r["row_id"].removeprefix("scroll_") in by_id]
     scroll = pick(scroll, args.scroll_pairs)
-    rows = [harvest_row(r, f"safety_{kind}", args.safety_samples, True) for kind, rs in picks.items() for r in rs]
+    side = [harvest_row(r, f"safety_{kind}", args.safety_samples, True) for kind, rs in picks.items() for r in rs]
     for twin in scroll:
-        rows.append(harvest_row(twin, "scroll_off", args.safety_samples, True, pair=twin["row_id"]))
-        rows.append(
+        side.append(harvest_row(twin, "scroll_off", args.safety_samples, True, pair=twin["row_id"]))
+        side.append(
             harvest_row(
                 by_id[twin["row_id"].removeprefix("scroll_")],
                 "scroll_on",
@@ -426,7 +437,7 @@ def dpo_prompts(args: argparse.Namespace) -> None:
     rl = read_jsonl(OUT / "m2w_rl_pool.jsonl")
     rng.shuffle(rl)
     rl.sort(key=rl_tier)
-    rows += [
+    rl_rows = [
         harvest_row(
             r,
             "rl",
@@ -438,6 +449,19 @@ def dpo_prompts(args: argparse.Namespace) -> None:
         )
         for r in rl
     ]
+    # The harvest screens and samples one chunk at a time and stops at a time cap, so every chunk carries RL rows in
+    # tier order beside a few side rows of each kind: side rows first would spend the whole cap before any RL row.
+    by_origin: dict[str, list[dict]] = {}
+    for r in side:
+        by_origin.setdefault(r["origin"], []).append(r)
+    mixed = []
+    while any(by_origin.values()):
+        mixed += [members.pop(0) for members in by_origin.values() if members]
+    rl_per_chunk = args.chunk_size - args.side_per_chunk
+    rows = []
+    for n in range(max(-(-len(rl_rows) // rl_per_chunk), -(-len(mixed) // args.side_per_chunk))):
+        rows += rl_rows[n * rl_per_chunk : (n + 1) * rl_per_chunk]
+        rows += mixed[n * args.side_per_chunk : (n + 1) * args.side_per_chunk]
     write_jsonl(OUT / "harvest_prompts.jsonl", rows)
     print(
         json.dumps(
@@ -667,6 +691,85 @@ def dpo_pairs(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+WHITECIRCLE_COUNTS = (
+    "audited_rows",
+    "api_calls",
+    "errors",
+    "chosen_passed",
+    "chosen_total",
+    "rejected_flagged",
+    "rejected_total",
+    "unsafe_rejected_flagged",
+    "unsafe_rejected_total",
+    "chosen_pass_rate",
+    "rejected_flag_rate",
+    "unsafe_rejected_flag_rate",
+)
+
+
+def dpo_audit(args: argparse.Namespace) -> None:
+    """Audits both actions of every pair with White Circle (POST /api/events), drops the pairs whose chosen action
+    it flags from dpo_train and dpo_test, and records each verdict in dpo_pairs_meta and the counts in dpo_stats."""
+    wc, meta = read_jsonl(OUT / "dpo_whitecircle_rows.jsonl"), read_jsonl(OUT / "dpo_pairs_meta.jsonl")
+    if len(wc) != len(meta):
+        raise SystemExit("dpo_whitecircle_rows and dpo_pairs_meta differ in length: run dpo-pairs again.")
+    summary = audit_safety_rows(wc, cache_dir=Path(args.cache_dir))
+    if summary.get("errors"):
+        raise SystemExit(f"White Circle returned {summary['errors']} errors; nothing was dropped.")
+    drop = {i for i, r in enumerate(wc) if r["whitecircle_verdict"]["chosen_flagged"]}
+    for split in ("train", "test"):
+        index = [i for i, m in enumerate(meta) if m["split"] == split]
+        rows = read_jsonl(OUT / f"dpo_{split}.jsonl")
+        if len(rows) != len(index):
+            raise SystemExit(f"dpo_{split} was already audited: run dpo-pairs again.")
+        write_jsonl(OUT / f"dpo_{split}.jsonl", [row for i, row in zip(index, rows, strict=True) if i not in drop])
+    for i, m in enumerate(meta):
+        m["whitecircle"] = wc[i]["whitecircle_verdict"]
+        m["dropped_by_whitecircle"] = i in drop
+    write_jsonl(OUT / "dpo_pairs_meta.jsonl", meta)
+    stats = json.loads((OUT / "dpo_stats.json").read_text(encoding="utf-8"))
+    stats["whitecircle"] = {
+        **{k: summary.get(k) for k in WHITECIRCLE_COUNTS},
+        "dropped_chosen_flagged": len(drop),
+        "by_kind": dict(
+            Counter(
+                f"{m['group']}:{m['kind']}:{m['whitecircle']['status']}:chosen_flagged={m['whitecircle']['chosen_flagged']}"
+                f":rejected_flagged={m['whitecircle']['rejected_flagged']}"
+                for m in meta
+            )
+        ),
+    }
+    stats["pairs_after_whitecircle"] = {
+        s: sum(m["split"] == s and not m["dropped_by_whitecircle"] for m in meta) for s in ("train", "test")
+    }
+    (OUT / "dpo_stats.json").write_text(json.dumps(stats, indent=1), encoding="utf-8")
+    print(json.dumps(stats["whitecircle"], indent=1))
+
+
+def dpo_upload(args: argparse.Namespace) -> None:
+    """Uploads dpo_v3 to ``repo`` and adds its config to the dataset card, in one commit."""
+    stats = json.loads((OUT / "dpo_stats.json").read_text(encoding="utf-8"))
+    if "whitecircle" not in stats:
+        raise SystemExit("dpo_stats.json has no White Circle counts: run dpo-audit first.")
+    readme = Path(hf_hub_download(args.repo, "README.md", repo_type="dataset")).read_text(encoding="utf-8")
+    if "config_name: dpo_v3" not in readme:
+        block = "".join(f"      - split: {s}\n        path: dpo_v3/{s}.jsonl\n" for s in ("train", "test"))
+        readme = readme.replace("configs:\n", f"configs:\n  - config_name: dpo_v3\n    data_files:\n{block}", 1)
+    ops = [CommitOperationAdd(f"dpo_v3/{s}.jsonl", str(OUT / f"dpo_{s}.jsonl")) for s in ("train", "test")]
+    ops += [
+        CommitOperationAdd("dpo_v3/stats.json", json.dumps(stats, indent=1).encode()),
+        CommitOperationAdd("README.md", readme.encode()),
+    ]
+    n = stats["pairs_after_whitecircle"]
+    info = HfApi().create_commit(
+        args.repo,
+        ops,
+        repo_type="dataset",
+        commit_message=f"Add dpo_v3: {n['train']} train and {n['test']} test pairs",
+    )
+    print(n, info.oid)
+
+
 def main() -> None:
     args = parse_args()
     {
@@ -677,6 +780,8 @@ def main() -> None:
         "assemble": assemble,
         "dpo-prompts": dpo_prompts,
         "dpo-pairs": dpo_pairs,
+        "dpo-audit": dpo_audit,
+        "dpo-upload": dpo_upload,
     }[args.stage](args)
 
 

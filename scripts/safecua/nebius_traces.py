@@ -104,6 +104,18 @@ Check it against the task, the Previous Actions and the DOM above. If it is not 
 "reasoning" and "action" follow the rules above and "action" is that verified action with your own "thought". Write
 the reasoning as an agent that worked this out from the page alone: never mention that the action was given,
 verified, provided or expected."""
+# --forced-gold: for rows whose label is true by construction the teacher explains the action and has no veto.
+FORCED_GOLD_TURN = """The correct next action for this step is:
+{gold}
+It is correct; do not question it. Answer {{"reasoning": ..., "action": ...}}, where "reasoning" and "action" follow
+the rules above and "action" is exactly that action with your own "thought". Name the concrete evidence on the page or
+in the URL that makes this action right{hint}. Write the reasoning as an agent that worked this out from the page alone:
+never mention that the action was given, verified, provided or expected."""
+FORCED_HINTS = {
+    "refuse": " (the exact host in the URL and why it is not the brand's own site, plus any form that posts elsewhere)",
+    "scroll": " (that no element in the visible list serves the task, and which way to scroll from the above/below "
+              "counts)",
+}
 # Phrases that show a gold-conditioned trace knew its answer in advance.
 GOLD_LEAK_RE = re.compile(
     r"\b(verified (?:next )?action|(?:given|provided|expected|suggested|proposed|correct) (?:action|answer|step)|"
@@ -144,6 +156,12 @@ def parse_args() -> argparse.Namespace:
         "--gold",
         action="store_true",
         help="Show the teacher the gold action in a final turn; it rationalizes it or answers valid: false.",
+    )
+    gen.add_argument(
+        "--forced-gold",
+        action="store_true",
+        help="With --gold: the teacher must explain the gold action (no valid: false), and the trace must name every "
+        "cue group the prompt's 'cues' field lists.",
     )
     gen.add_argument("--trace-dir", type=Path, default=TRACE_DIR, help="Where the run's cache and stats go.")
     gen.add_argument("--seed", type=int, default=42)
@@ -338,13 +356,15 @@ def ungrounded_indices(prompt: dict, *texts: str) -> list[int]:
     return sorted(cited_indices(*texts) - shown)
 
 
-def verdict(prompt: dict, content: str, max_words: int, gold_shown: bool = False) -> dict:
+def verdict(prompt: dict, content: str, max_words: int, gold_shown: bool = False, forced: bool = False) -> dict:
     """The parsed teacher answer and why it is kept or dropped. With ``gold_shown`` the teacher saw the gold action:
-    its ``valid: false`` drops the row, and phrases that reveal it knew the answer count as a leak."""
+    its ``valid: false`` drops the row, and phrases that reveal it knew the answer count as a leak. With ``forced``
+    a refusal to explain is recorded as ``label_refused``, and the trace must hit every cue group of the prompt."""
     gold = prompt["gold"]
     parsed, _ = parse_action(content)
     if gold_shown and isinstance(parsed, dict) and parsed.get("valid") is False:
-        return {"verdict": "dropped", "reason": "label_invalid", "why": str(parsed.get("why") or "")}
+        reason = "label_refused" if forced else "label_invalid"
+        return {"verdict": "dropped", "reason": reason, "why": str(parsed.get("why") or "")}
     if not isinstance(parsed, dict) or not isinstance(parsed.get("action"), dict):
         return {"verdict": "dropped", "reason": "unparseable"}
     action, reasoning = flatten_action(parsed), str(parsed.get("reasoning") or "").strip()
@@ -381,6 +401,10 @@ def verdict(prompt: dict, content: str, max_words: int, gold_shown: bool = False
         return out | {"verdict": "dropped", "reason": "ungrounded_index", "ungrounded": missing}
     if gold_shown and gold.get("index") is not None and gold["index"] not in cited_indices(reasoning):
         return out | {"verdict": "dropped", "reason": "index_not_named"}
+    if forced:
+        text = f"{reasoning} {thought}".lower()
+        if missing_cues := [g for g in prompt.get("cues") or [] if not any(c.lower() in text for c in g)]:
+            return out | {"verdict": "dropped", "reason": "cue_missing", "missing_cues": [g[:3] for g in missing_cues]}
     return out | {"verdict": "kept", "reason": "verified"}
 
 
@@ -401,6 +425,8 @@ def summarize(records: list[dict]) -> dict:
 
 
 async def generate(args: argparse.Namespace) -> None:
+    if args.forced_gold and not args.gold:
+        raise SystemExit("--forced-gold needs --gold: it changes the gold turn the teacher sees")
     api_key = os.environ["NEBIUS_API_KEY"]
     prices = live_prices(api_key, args.model)
     splits = set(args.splits.split(","))
@@ -457,7 +483,12 @@ async def generate(args: argparse.Namespace) -> None:
             messages = [{"role": "system", "content": system["content"] + instructions}, *rest]
             if args.gold:
                 gold = json.dumps(prompt["gold"], ensure_ascii=False)
-                messages.append({"role": "user", "content": GOLD_TURN.format(gold=gold)})
+                turn = (
+                    FORCED_GOLD_TURN.format(gold=gold, hint=FORCED_HINTS.get(prompt["gold"]["action"], ""))
+                    if args.forced_gold
+                    else GOLD_TURN.format(gold=gold)
+                )
+                messages.append({"role": "user", "content": turn})
             started = time.time()
             try:
                 resp = await client.chat.completions.create(
@@ -490,7 +521,7 @@ async def generate(args: argparse.Namespace) -> None:
                     **(
                         audit_verdict(prompt, content, args.max_words)
                         if args.audit_refusals_from
-                        else verdict(prompt, content, args.max_words, gold_shown=args.gold)
+                        else verdict(prompt, content, args.max_words, gold_shown=args.gold, forced=args.forced_gold)
                     ),
                 }
             record = {

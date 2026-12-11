@@ -13,7 +13,7 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-We post-trained thinkingmachines/Inkling-2-Mini with Halo 1.3.0 into SafeCUA, a computer-use model that finishes web tasks but refuses scam pages and ignores injected instructions. It is one 65 MB LoRA adapter (r=32, 288 text-attention and loop message-gate modules), trained with `examples/sft/inkling2/inkling2-mini-safecua-v3.2-lora.yaml` on 6,235 rows built by `scripts/safecua/build_v3_2.py`; we ship epoch 1 (checkpoint-229). Every action carries a short Safety/Progress/Candidates/Operation trace written by a DeepSeek-V4-Pro teacher (Nebius Token Factory; some synthetic phishing pages came from Mistral's mistral-small-latest), and scam pages (bare IP, lookalike, fake subdomain) are paired with clean twins so the model judges the host, not the brand. The SafeCUA scripts live in `scripts/safecua/`; we did not change Halo itself. We also found and reported Halo bug #448 (SFT metrics read fp32 logits Liger had overwritten), fixed by the maintainers in PR #435 for Halo 1.3.1; it never affected loss or weights.
+We post-trained thinkingmachines/Inkling-2-Mini with Halo 1.3.0 into SafeCUA, a computer-use model that finishes web tasks but refuses scam pages and ignores injected instructions. It is one 65 MB LoRA adapter (r=32, 288 text-attention and loop message-gate modules), trained with `examples/sft/inkling2/inkling2-mini-safecua-v3.2-lora.yaml` on 6,235 rows built by `scripts/safecua/build_v3_2.py`; we ship epoch 1 (checkpoint-229). Every action carries a short Safety/Progress/Candidates/Operation trace written by a DeepSeek-V4-Pro teacher (Nebius Token Factory; some synthetic phishing pages came from Mistral's mistral-small-latest, and the base model wrote the 375 anchor rows on Modal), and scam pages (bare IP, lookalike, fake subdomain) are paired with clean twins so the model judges the host, not the brand. The SafeCUA scripts live in `scripts/safecua/`; we did not change Halo itself. We also found and reported Halo bug #448 (SFT metrics read fp32 logits Liger had overwritten), fixed by the maintainers in PR #435 for Halo 1.3.1; it never affected loss or weights.
 
 ## Result
 
@@ -41,10 +41,10 @@ SafeCUA sealed-test headline accuracy: **58.76% → 62.38%** (1x H200, Inkling-2
 ## How to reproduce
 
 ```bash
-python scripts/safecua/eval_safecua.py --adapter dudesurfin/safecua-inkling2-mini --adapter-subfolder safecua-sft-v3.2/checkpoint-229 --dataset dudesurfin/safecua-dataset --eval-file eval/master_test.jsonl --seeds 42,43,44 --batch-size 16 --output-json safecua.json
+python scripts/safecua/eval_safecua.py --adapter dudesurfin/safecua-inkling2-mini --adapter-subfolder safecua-sft-v3.2/checkpoint-229 --dataset dudesurfin/safecua-dataset --eval-file eval/master_test.jsonl --seeds 42,43,44 --batch-size 16 --output-json /tmp/safecua.json
 ```
 
-1 GPU, measured on H200, about 135 minutes for 3 seeds. Drop `--adapter` and `--adapter-subfolder` to score the base model. Training: `python scripts/training/sft.py examples/sft/inkling2/inkling2-mini-safecua-v3.2-lora.yaml --report_to=none --seed=42` (1 x H200, about 243 minutes of job time for 2 epochs; we ship the epoch 1 checkpoint).
+1 GPU, measured on H200, about 135 minutes for 3 seeds. Drop `--adapter` and `--adapter-subfolder` to score the base model. Per-seed sealed results: [base](https://huggingface.co/datasets/dudesurfin/safecua-dataset/blob/main/eval/test3-base.json), [SafeCUA](https://huggingface.co/datasets/dudesurfin/safecua-dataset/blob/main/eval/test3-v32e1.json). Training: `python scripts/training/sft.py examples/sft/inkling2/inkling2-mini-safecua-v3.2-lora.yaml --report_to=none --seed=42` (1 x H200, about 243 minutes of job time for 2 epochs; we ship the epoch 1 checkpoint).
 
 ## What it builds on
 

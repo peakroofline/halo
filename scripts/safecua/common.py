@@ -182,23 +182,14 @@ _DEFAULT_GATES: dict[str, dict[str, str]] = {
 }
 
 
-def load_dotenv(env_path: Path | None = None) -> None:
-    """Load key=value pairs from a .env file into os.environ without printing secrets."""
-    candidates: list[Path] = []
-    if env_path is not None:
-        candidates.append(Path(env_path))
-    else:
-        candidates.append(Path(__file__).resolve().parents[2] / ".env")
-        candidates.append(Path.cwd() / ".env")
-
-    target: Path | None = None
-    for cand in candidates:
-        if cand.is_file():
-            target = cand
-            break
+def read_dotenv(env_path: Path | None = None) -> dict[str, str]:
+    """The key=value pairs of the repo's .env (or ``env_path``), without touching os.environ or printing them."""
+    candidates = [Path(env_path)] if env_path is not None else [Path(__file__).resolve().parents[2] / ".env",
+                                                                 Path.cwd() / ".env"]
+    target = next((cand for cand in candidates if cand.is_file()), None)
+    values: dict[str, str] = {}
     if target is None:
-        return
-
+        return values
     for raw in target.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -212,7 +203,15 @@ def load_dotenv(env_path: Path | None = None) -> None:
         val = val.strip()
         if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
             val = val[1:-1]
-        if key and val and not os.environ.get(key):
+        if key and val:
+            values[key] = val
+    return values
+
+
+def load_dotenv(env_path: Path | None = None) -> None:
+    """Load key=value pairs from a .env file into os.environ without printing secrets."""
+    for key, val in read_dotenv(env_path).items():
+        if not os.environ.get(key):
             os.environ[key] = val
 
 

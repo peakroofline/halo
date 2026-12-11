@@ -75,6 +75,7 @@ volume = modal.Volume.from_name("halo-runs", version=2)
         modal.Secret.from_dict(SERVE_ENV),
     ],
     scaledown_window=150,
+    max_containers=3,  # one H200 per parallel seed worker; the account runs at most 10 GPUs
     startup_timeout=900,
     timeout=600,
 )

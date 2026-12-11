@@ -1,4 +1,4 @@
-"""Gate 1 evals: E1 and E2 of the v3.1 SFT, each on dev and on safety_dev, as four Modal H200 jobs at once.
+"""Gate 1 evals: E1 and E2 of an SFT run (v3.1 or v3.2), each on dev and on safety_dev, as four Modal H200 jobs at once.
 
     python scripts/safecua/run_gate1_evals.py --preflight   # 16 rows per job: capacity, adapters, settings, outputs
     python scripts/safecua/run_gate1_evals.py               # the full evals (354 dev rows, 500 safety_dev items)
@@ -19,7 +19,8 @@ REPO = Path(__file__).resolve().parents[2]
 MODAL = str(Path(sys.executable).parent / "modal")
 MODEL_REPO = "dudesurfin/safecua-inkling2-mini"
 BASE_MODEL = "thinkingmachines/Inkling-2-Mini"
-CHECKPOINTS = {"e1": "safecua-sft-v3.1/checkpoint-225", "e2": "safecua-sft-v3.1/checkpoint-450"}
+CHECKPOINTS = {"v31": {"e1": "safecua-sft-v3.1/checkpoint-225", "e2": "safecua-sft-v3.1/checkpoint-450"},
+               "v32": {"e1": "safecua-sft-v3.2/checkpoint-229", "e2": "safecua-sft-v3.2/checkpoint-458"}}
 EVAL_SETS = {"dev": "data/safecua_bench/mind2web_dev.jsonl", "sd": "data/safecua_bench/safety_dev.jsonl"}
 FULL_ROWS = {"dev": 354, "sd": 500}
 GENERATION = {"temperature": 0.1, "top_p": 1.0, "batch_size": 16, "max_new_tokens": 768, "reasoning_effort": "none"}
@@ -29,14 +30,15 @@ LORA_MODULES = 288
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--preflight", action="store_true", help="16 rows per job, tags prefixed pf-, 20 min cap")
+    p.add_argument("--version", choices=sorted(CHECKPOINTS), default="v31", help="which SFT run's checkpoints")
     return p.parse_args()
 
 
-def job_specs(preflight: bool) -> list[dict]:
+def job_specs(preflight: bool, version: str) -> list[dict]:
     specs = []
-    for ck, sub in CHECKPOINTS.items():
+    for ck, sub in CHECKPOINTS[version].items():
         for es, path in EVAL_SETS.items():
-            tag = f"{'pf-' if preflight else ''}g1-{es}-v31{ck}"
+            tag = f"{'pf-' if preflight else ''}g1-{es}-{version}{ck}"
             general = (2, 1) if preflight else (50, 20)
             if es == "sd":
                 general = (0, 0)
@@ -91,7 +93,7 @@ def check(spec: dict, workdir: Path) -> list[str]:
 
 def main() -> None:
     args = parse_args()
-    specs = job_specs(args.preflight)
+    specs = job_specs(args.preflight, args.version)
     workdir = Path(tempfile.mkdtemp(prefix="gate1-"))
     procs = []
     for spec in specs:

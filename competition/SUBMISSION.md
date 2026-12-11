@@ -9,6 +9,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: thinkingmachines/Inkling-2-Mini
 - Best-use tracks: modal, baseten, nebius, firecrawl, lovable, white-circle
 - Team lead: @peakroofline
+- Team: Gopi Krishna Pullatikurti (@peakroofline) and Ateeksh Sood (@ateekshSood)
 - Branch of the public fork that holds the final code: work
 
 ## What changed and why

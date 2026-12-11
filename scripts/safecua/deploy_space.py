@@ -4,6 +4,9 @@ Space's Dockerfile and README are written here and go only to the Space repo; th
 ~/.safecua/space.json (outside the repo), which live_browser.py reads.
 
     python scripts/safecua/deploy_space.py deploy --space dudesurfin/safecua-live
+    # hosted and billed by the login (rlAlgoLol), reading dudesurfin's private adapters with .env's HF_TOKEN
+    python scripts/safecua/deploy_space.py deploy --space rlAlgoLol/safecua-live-eval --runtime-token-env HF_TOKEN \
+        --adapters v32e1=safecua-sft-v3.2/checkpoint-229 --expected-lora v32e1=288 --max-prompt-tokens 5120
     python scripts/safecua/deploy_space.py status      # runtime stage and GET /health
     python scripts/safecua/deploy_space.py logs        # the container's run log
     python scripts/safecua/deploy_space.py pause       # stops billing until the next restart
@@ -18,6 +21,9 @@ from pathlib import Path
 
 import httpx
 from huggingface_hub import CommitOperationAdd, HfApi, get_token
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import read_dotenv  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = Path.home() / ".safecua" / "space.json"
@@ -78,11 +84,21 @@ def deploy(args: argparse.Namespace) -> None:
     token = get_token()
     if not token:
         sys.exit("No HF token: run `hf auth login` first.")
+    owner = args.space.split("/", 1)[0]
+    if api.whoami()["name"] != owner:
+        sys.exit(
+            f"The Hub login is not {owner!r}, the account that hosts and pays for {args.space}: log in as {owner} "
+            "(and leave HF_TOKEN unset in this shell)."
+        )
+    # The Space reads the adapters with this token; the login above only creates and bills the Space.
+    runtime_token = read_dotenv().get(args.runtime_token_env) if args.runtime_token_env else token
+    if not runtime_token:
+        sys.exit(f"{args.runtime_token_env} is not in .env.")
     config = json.loads(CONFIG_PATH.read_text()) if CONFIG_PATH.exists() else {}
     if config.get("space") != args.space or not config.get("api_key"):
         config = {"space": args.space, "api_key": secrets.token_urlsafe(32)}
     space_secrets = [
-        {"key": "HF_TOKEN", "value": token, "description": "Hub reads of the base, adapters and eval rows"},
+        {"key": "HF_TOKEN", "value": runtime_token, "description": "Hub reads of the base, adapters and eval rows"},
         {"key": "SAFECUA_API_KEY", "value": config["api_key"], "description": "X-SafeCUA-Key for /act"},
     ]
     space_variables = [
@@ -206,6 +222,12 @@ def main() -> None:
     )
     dep.add_argument("--expected-lora", default="v3=288")
     dep.add_argument("--max-prompt-tokens", type=int, default=6144, help="Longest prompt the GPU serves.")
+    dep.add_argument(
+        "--runtime-token-env",
+        default=None,
+        help="A .env key whose token the Space gets as HF_TOKEN to read private adapters owned by another account "
+        "(the value is never printed); default: the Hub login's own token.",
+    )
     sub.add_parser("status")
     log = sub.add_parser("logs")
     log.add_argument("--kind", choices=("run", "build"), default="run")

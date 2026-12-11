@@ -19,10 +19,11 @@ from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 
 import torch
-from action_scoring import PAD_TOKEN, action_matches, parse_action, split_completion
+from action_scoring import PAD_TOKEN, action_matches, split_completion
 from common import SYSTEM_PROMPT, format_user_turn, validate_action_dict
 from dom_dehydrator import DehydrateResult, dehydrate_flat_dom_tree, dehydrate_html
 from eval_safecua import generate, load_for_generation, render_prompt
+from eval_scoring import read_action
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from huggingface_hub import hf_hub_download, snapshot_download
@@ -307,7 +308,7 @@ def run_boot_check() -> None:
             gold = row["action"]
             for name in (BASE, *engine.peft_names):
                 out = engine.complete(name, prompt, temperature=0.0, max_new_tokens=512, seed=0)
-                pred, _ = parse_action(out["answer"])
+                pred = read_action(out["raw_completion"])["pred"]
                 record = {
                     "row_id": row["row_id"],
                     "model": name,
@@ -423,7 +424,10 @@ def dehydrate(req: ActRequest, max_dom_tokens: int) -> tuple[DehydrateResult, bo
 
 
 def act_result(out: dict, res: DehydrateResult) -> dict:
-    action, strict = parse_action(out["answer"])
+    """The step as the eval reads it (``read_action``): the action run is its strict reading, else the lenient
+    rescue, and ``rescued`` says which."""
+    read = read_action(out["raw_completion"])
+    action = read["pred"] or read["rescued"]
     valid, error = validate_action_dict(action, res.element_map) if action else (False, "no JSON action in the answer")
     index = action.get("index") if action else None
     meta = res.element_map.get(index) if isinstance(index, int) and not isinstance(index, bool) else None
@@ -432,7 +436,9 @@ def act_result(out: dict, res: DehydrateResult) -> dict:
         "reasoning": out["reasoning"],
         "thought": (action or {}).get("thought"),
         "action": action,
-        "strict_json": strict,
+        "strict_json": read["strict_json"],
+        "tool_call": read["tool_call"],
+        "rescued": read["pred"] is None and read["rescued"] is not None,
         "valid": valid,
         "validation_error": None if valid else error,
         "element_meta": {"index": index, **meta} if meta else None,

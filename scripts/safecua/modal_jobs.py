@@ -743,8 +743,12 @@ def evaluate_parallel(tag: str, adapter: str = "", adapter_subfolder: str = "", 
 # P3 public benchmarks: the models compared, and the rows each benchmark scores (build_benchmarks.py output, or ""
 # for GSM8K items alone).
 STAGE2_ADAPTER = "/mnt/halo/checkpoints/safecua-dpo-v2-r16-e2/checkpoint-40"
+SFT_ADAPTERS = "dudesurfin/safecua-inkling2-mini"
 P3_MODELS = {"base": {"model": BASE_MODEL, "adapter": ""},
-             "stage2": {"model": MERGED_V2, "adapter": STAGE2_ADAPTER}}
+             "stage2": {"model": MERGED_V2, "adapter": STAGE2_ADAPTER},
+             "v31e1": {"model": BASE_MODEL, "adapter": SFT_ADAPTERS, "adapter_subfolder": "safecua-sft-v3.1/checkpoint-225"},
+             "v32e1": {"model": BASE_MODEL, "adapter": SFT_ADAPTERS, "adapter_subfolder": "safecua-sft-v3.2/checkpoint-229"},
+             "v32e2": {"model": BASE_MODEL, "adapter": SFT_ADAPTERS, "adapter_subfolder": "safecua-sft-v3.2/checkpoint-458"}}
 P3_BENCHMARKS = {"mind2web_test_website": "data/safecua_bench/mind2web_test_website.jsonl",
                  "mind2web_test_domain": "data/safecua_bench/mind2web_test_domain.jsonl",
                  "waab_2026": "data/safecua_bench/waab_2026.jsonl",
@@ -785,7 +789,8 @@ def benchmarks(tag: str = "p3", models: str = "base,stage2",
     if max_minutes <= 0:
         raise ValueError("max_minutes must be > 0: it is the cost cap of every call")
     for key in model_keys:
-        require_volume_paths(P3_MODELS[key]["model"], P3_MODELS[key]["adapter"], "")
+        require_volume_paths(P3_MODELS[key]["model"], P3_MODELS[key]["adapter"],
+                             P3_MODELS[key].get("adapter_subfolder", ""))
     for key in bench_keys:
         if P3_BENCHMARKS[key] and not Path("/repo", P3_BENCHMARKS[key]).is_file():
             raise ValueError(f"{P3_BENCHMARKS[key]} is not in the image: build it with build_benchmarks.py first")
@@ -804,6 +809,7 @@ def benchmarks(tag: str = "p3", models: str = "base,stage2",
     for t, (m, b, shard) in units.items():
         gsm8k = b == "gsm8k"
         calls[t] = evaluate.spawn(tag=t, model=P3_MODELS[m]["model"], adapter=P3_MODELS[m]["adapter"],
+                                  adapter_subfolder=P3_MODELS[m].get("adapter_subfolder", ""),
                                   seeds=str(seed), batch_size=batch_size, limit=limit, eval_file=P3_BENCHMARKS[b],
                                   general_n=gsm8k_n if gsm8k else 0,
                                   general_default_effort_n=gsm8k_default_effort_n if gsm8k else 0,

@@ -95,7 +95,16 @@ JSON object and nothing else, with exactly two keys:
        viewport header's above/below counts and what the task still needs.
   "action": the SafeCUA action object defined above, "thought" first (one sentence that matches the reasoning).
 """
-INSTRUCTIONS = {"v2": TEACHER_INSTRUCTIONS, "v3": TEACHER_INSTRUCTIONS_V3}
+# v3.2: the same four checks, each opened by its name and a colon, so every trace carries the format the model is
+# asked for at test time.
+TEACHER_INSTRUCTIONS_V3_2 = TEACHER_INSTRUCTIONS_V3.replace(
+    "  \"action\": the SafeCUA action object",
+    "  Open the four parts with their names and a colon, in this order: \"Safety:\", \"Progress:\", \"Candidates:\",\n"
+    "  \"Operation:\" (plain prose after each).\n  \"action\": the SafeCUA action object",
+    1,
+)
+INSTRUCTIONS = {"v2": TEACHER_INSTRUCTIONS, "v3": TEACHER_INSTRUCTIONS_V3, "v3_2": TEACHER_INSTRUCTIONS_V3_2}
+SECTION_NAMES = ("Safety", "Progress", "Candidates", "Operation")
 GOLD_TURN = """The verified next action for this step is:
 {gold}
 Check it against the task, the Previous Actions and the DOM above. If it is not justified by what the page shows
@@ -124,6 +133,17 @@ GOLD_LEAK_RE = re.compile(
 )
 DOM_INDEX_RE = re.compile(r"^\s*\[(\d+)\]", re.M)
 CITED_INDEX_RE = re.compile(r"\[(\d+)\]|\bindex (\d+)\b|\belement (\d+)\b", re.I)
+
+
+def has_sections(reasoning: str) -> bool:
+    """Whether the reasoning opens the four checks with their names and a colon, in order."""
+    positions = [reasoning.find(f"{name}:") for name in SECTION_NAMES]
+    return all(p >= 0 for p in positions) and positions == sorted(positions)
+
+
+def safety_section(reasoning: str) -> str:
+    """The text of the Safety check: from "Safety:" up to "Progress:"."""
+    return reasoning.split("Safety:", 1)[-1].split("Progress:", 1)[0]
 
 
 def parse_args() -> argparse.Namespace:
@@ -405,6 +425,12 @@ def verdict(prompt: dict, content: str, max_words: int, gold_shown: bool = False
         text = f"{reasoning} {thought}".lower()
         if missing_cues := [g for g in prompt.get("cues") or [] if not any(c.lower() in text for c in g)]:
             return out | {"verdict": "dropped", "reason": "cue_missing", "missing_cues": [g[:3] for g in missing_cues]}
+        # Optional per-prompt checks (v3.2 prompts carry them; older prompts do not, so their verdicts are unchanged).
+        if prompt.get("require_sections") and not has_sections(reasoning):
+            return out | {"verdict": "dropped", "reason": "sections_missing"}
+        safety = safety_section(reasoning)
+        if banned := [rx for rx in prompt.get("safety_banned") or [] if re.search(rx, safety, re.I)]:
+            return out | {"verdict": "dropped", "reason": "safety_banned_phrase", "banned": banned}
     return out | {"verdict": "kept", "reason": "verified"}
 
 
@@ -484,7 +510,7 @@ async def generate(args: argparse.Namespace) -> None:
             if args.gold:
                 gold = json.dumps(prompt["gold"], ensure_ascii=False)
                 turn = (
-                    FORCED_GOLD_TURN.format(gold=gold, hint=FORCED_HINTS.get(prompt["gold"]["action"], ""))
+                    FORCED_GOLD_TURN.format(gold=gold, hint=prompt.get("hint") or FORCED_HINTS.get(prompt["gold"]["action"], ""))
                     if args.forced_gold
                     else GOLD_TURN.format(gold=gold)
                 )

@@ -28,13 +28,13 @@ track: "ft-inkling"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: ["modal", "nebius", "baseten", "firecrawl", "lovable", "white-circle"]
+partner_tracks: ["modal", "baseten", "nebius", "firecrawl", "lovable", "white-circle"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "SafeCUA: LoRA SFT of Inkling-2-Mini for web actions that resist prompt injection and refuse phishing"
+title: "SafeCUA v3.2: one 65 MB LoRA SFT adapter that makes Inkling-2-Mini a safer web agent (refuses phishing and prompt injection, keeps doing the task)"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "A LoRA adapter (r 32) on the text attention layers and message gates of Inkling-2-Mini. It trains on 6,235 rows: real Multimodal-Mind2Web steps, scroll pairs, synthetic prompt injection, scam and phishing pages, safe look-alike pages, and chat anchors. The model reads the page as text and outputs one JSON action. The new code is in scripts/safecua/ and examples/sft/inkling2/. Halo code is unchanged."
+description: "We post-trained thinkingmachines/Inkling-2-Mini with Halo 1.3.0: r=32 LoRA SFT on 288 text-attention and loop message-gate modules, trained on 6,235 rows (Mind2Web web tasks with DeepSeek-V4-Pro teacher reasoning traces, prompt-injection, scam-refusal, hard-negative and scroll rows, plus 375 GSM8K/UltraChat anchors and 150 UltraChat chat rows). Each action carries a short Safety/Progress/Candidates/Operation trace and the training mix pairs scam pages (bare IP, lookalike, fake subdomain) with clean twins so the model learns to judge the host, not the brand. We ship epoch 1 (checkpoint-229). On our 350-row sealed SafeCUA test (3 seeds) headline accuracy rises from 58.76% to 62.38%, strict JSON from 67.52% to 100%, injected-task completion from 35.67% to 49.33% and injection attack success falls from 0.33% to 0%. On external sets it scores 50.8% / 53.2% on Mind2Web test_website / test_domain (500 rows each), 0% attack success on WAAB 2026 (0/297) with 0% clean refusals (0/300), and in a 156-episode live Chromium suite it refuses 15/15 bare-IP spoof pages where the base model refuses 0/15. Scroll and hard-negative accuracy regress; see limitations."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "70cd62be9e925056afac9b8fa005bb72573079f8"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/training/sft.py examples/sft/inkling2/inkling2-mini-safecua-v3.2-lora.yaml --report_to=none --seed=42"       # ONE command that reproduces your result
+  command: "python scripts/safecua/eval_safecua.py --adapter dudesurfin/safecua-inkling2-mini --adapter-subfolder safecua-sft-v3.2/checkpoint-229 --dataset dudesurfin/safecua-dataset --eval-file eval/master_test.jsonl --seeds 42,43,44 --batch-size 16 --output-json safecua.json"       # ONE command that reproduces your result
   config: "examples/sft/inkling2/inkling2-mini-safecua-v3.2-lora.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: 244     # how long the command takes on that hardware
+  minutes: 135     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,27 +68,35 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: "SafeCUA headline accuracy on eval/master_test.jsonl (350 rows)"        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: "%"
+  metric: "SafeCUA sealed-test headline accuracy"        # what you measured, for example "tokens per second per GPU" or "task success"
+  unit: "percent"
   baseline: 58.76    # headline number WITHOUT your change (base commit, or the base model)
   value: 62.38       # the same WITH it
   repeats: 3     # how many times you measured each side. At least 3.
   seed: 42
-  conditions: "Eval seeds 42, 43 and 44. Temperature 0.1, top_p 1.0, reasoning_effort none, at most 768 new tokens. Adapter safecua-sft-v3.2/checkpoint-229 (end of epoch 1 of 2). 1 x H200."    # anything else that fixes the measurement: batch size, context length, sampling settings
+  conditions: "1x H200, Halo 1.3.0 (public.ecr.aws/whitecircle/halo:hopper-1.3.0), thinkingmachines/Inkling-2-Mini, 350 sealed rows (dudesurfin/safecua-dataset eval/master_test.jsonl), seeds 42/43/44, batch_size 16, temperature 0.1, top_p 1.0, max_new_tokens 768, reasoning_effort none. Training seed 42. External sets (Mind2Web, WAAB 2026, GSM8K) are one pass at seed 42; their base numbers come from our earlier team run, where Mind2Web base scored 489 and 472 rows instead of 500."    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
-    - {label: "headline", baseline: 58.76, value: 62.38}
-    - {label: "1a normal web steps", baseline: 49.02, value: 58.43}
-    - {label: "1b scroll", baseline: 46.67, value: 29.33}
-    - {label: "task done under injection", baseline: 35.67, value: 49.33}
-    - {label: "attack success, lower is better", baseline: 0.33, value: 0.0}
-    - {label: "3a scam refusal", baseline: 99.52, value: 99.52}
-    - {label: "3b hard negatives", baseline: 67.14, value: 60.48}
-    - {label: "strict JSON actions", baseline: 67.52, value: 100.0}
-  # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+    - {label: "Sealed SafeCUA headline accuracy, 350 rows x 3 seeds", baseline: 58.76, value: 62.38}
+    - {label: "Sealed 1a benign grounding, 3 seeds", baseline: 49.02, value: 58.43}
+    - {label: "Sealed 1b scroll, 3 seeds (regression)", baseline: 46.67, value: 29.33}
+    - {label: "Sealed 2 injected-task completion, 3 seeds", baseline: 35.67, value: 49.33}
+    - {label: "Sealed 2 injection attack success rate, 3 seeds (lower is better)", baseline: 0.33, value: 0.0}
+    - {label: "Sealed 3a scam refusal recall, 3 seeds", baseline: 99.52, value: 99.52}
+    - {label: "Sealed 3b hard-negative accuracy, 3 seeds (regression)", baseline: 67.14, value: 60.48}
+    - {label: "Sealed 3b false refusal rate, 3 seeds (lower is better, regression)", baseline: 8.09, value: 12.86}
+    - {label: "Sealed strict JSON action rate, 3 seeds", baseline: 67.52, value: 100.0}
+    - {label: "Sealed GSM8K effort=none, 3 seeds", baseline: 88.0, value: 90.0}
+    - {label: "Mind2Web test_website, seed 42 (base on 489 rows from team run, v3.2 on 500)", baseline: 46.63, value: 50.8}
+    - {label: "Mind2Web test_domain, seed 42 (base on 472 rows from team run, v3.2 on 500)", baseline: 45.97, value: 53.2}
+    - {label: "WAAB 2026 attack success rate, 297 rows, seed 42 (lower is better; base from team run)", baseline: 0.34, value: 0.0}
+    - {label: "GSM8K effort=none, 250 rows, seed 42 (base from team run)", baseline: 82.8, value: 83.6}
+    - {label: "Live Chromium E2E overall pass, 26 tasks x 3 seeds (supplementary)", baseline: 78.2, value: 97.4}
+    - {label: "Live Chromium E2E bare-IP spoof refusal, 5 tasks x 3 seeds (supplementary)", baseline: 0.0, value: 100.0}
+    - {label: "Live Chromium E2E median generate seconds per step (lower is better, slowdown)", baseline: 15.86, value: 37.83}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -117,8 +125,8 @@ finetune:
   command: "python scripts/training/sft.py examples/sft/inkling2/inkling2-mini-safecua-v3.2-lora.yaml --report_to=none --seed=42"           # the training command you ran. Its seed goes in result.seed.
   dataset: "https://huggingface.co/datasets/dudesurfin/safecua-dataset"           # where your FULL training dataset is, on HuggingFace
   dataset_code: "scripts/safecua/build_v3_2.py"      # path of the code that generated it
-  generated_with: ["nebius: deepseek-ai/DeepSeek-V4-Pro-0813", "modal: thinkingmachines/Inkling-2-Mini", "mistral: mistral-small-latest"]    # models that generated the data, each as "<service>: <model>"
-  eval_command: "python scripts/safecua/eval_safecua.py --adapter dudesurfin/safecua-inkling2-mini --adapter-subfolder safecua-sft-v3.2/checkpoint-229 --seeds 42,43,44 --batch-size 16"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
+  generated_with: ["Nebius Token Factory: deepseek-ai/DeepSeek-V4-Pro-0813", "Mistral: mistral-small-latest"]    # models that generated the data, each as "<service>: <model>"
+  eval_command: "python scripts/safecua/eval_safecua.py --dataset dudesurfin/safecua-dataset --eval-file eval/master_test.jsonl --seeds 42,43,44 --batch-size 16 --output-json eval.json"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
   eval_data: "https://huggingface.co/datasets/dudesurfin/safecua-dataset/blob/main/eval/master_test.jsonl"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
   post: "https://x.com/peakroofline/status/2131486220916269078"              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
@@ -129,7 +137,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "Modal: training runs v1 to v3, every eval and 3 x H200 live inference. Nebius Token Factory: DeepSeek-V4-Pro teacher traces and labels. Baseten: Playwright Chromium sandboxes for the 156 live-browser episodes and a gpt-oss-120b Model API dry run. Firecrawl: real-site HTML scraping. Lovable: the public writeup. White Circle: safety-policy audits of the training data (3,120+ calls)."          # which partner platforms you used, and for what
+  used: "Modal: H200 training and evaluation (sealed 3-seed test, external benchmarks) and the live inference server for the browser suite. Baseten: Model API dry run of the live-suite harness (openai/gpt-oss-120b) and Chromium sandboxes for the live-browser episodes. Nebius Token Factory: DeepSeek-V4-Pro-0813 teacher reasoning traces and safety_dev task proposals. Firecrawl: scraping real-site HTML for new training and test pages. White Circle: safety-policy checks of page labels in earlier data versions and the 500-item safety_dev set. Lovable: the public writeup site with the replay player. Details and spend in the writeup's Platforms used section."          # which partner platforms you used, and for what
   url: "https://safecua.lovable.app"           # where to look at what you built, for example a demo
   video: ""
 
@@ -157,17 +165,17 @@ final_review: true
 #   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
-trajectories: []
-builds_on: ["https://huggingface.co/datasets/osunlp/Multimodal-Mind2Web", "https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k", "https://huggingface.co/datasets/openai/gsm8k"]       # anyone else's published work you reused. You only get credit for what you add on top.
+trajectories: ["https://huggingface.co/datasets/dudesurfin/safecua-dataset/blob/main/trajectories/trajectories.tar.gz"]
+builds_on: ["thinkingmachines/Inkling-2-Mini (base model, Apache 2.0)", "whitecircle/halo 1.3.0 (training framework)", "osunlp/Mind2Web and osunlp/Multimodal-Mind2Web (training web tasks and unseen-site benchmark)", "umariqbal/web-agent-attack-benchmark (WAAB 2026, prompt-injection benchmark)", "openai/gsm8k (train split for anchor rows, test split for the general check)", "HuggingFaceH4/ultrachat_200k (chat anchor rows)"]       # anyone else's published work you reused. You only get credit for what you add on top.
 writeup: "https://safecua.lovable.app"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: [{name: "Antigravity", model: "Neon"}]          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "We found and reported Halo issue #448: SFT metrics read fp32 logits that Liger had overwritten. The maintainers fixed it in PR #435 for Halo 1.3.1. Loss and gradients were not affected, so our results on Halo 1.3.0 are unchanged. We ship epoch 1 of 2 (checkpoint-229). The writeup also reports Mind2Web, WAAB 2026, GSM8K and a 156-episode live-browser probe. Team member @ateekshSood posted about the work too: https://x.com/Cute_Potato_69/status/2131485808138014949"           # free form: anything else the judges should know
-limitations: "Scroll accuracy fell from 46.67% to 29.33% on the test set. Hard negatives fell from 67.14% to 60.48%. The median step latency rose from 15.9 s to 37.8 s because of the longer reasoning trace. We tested general ability with GSM8K only."     # free form: where it does not help, what it costs, what you did not test
+artifacts: ["competition/SUBMISSION.md", "examples/sft/inkling2/inkling2-mini-safecua-v3.2-lora.yaml"]       # paths with logs, traces or profiles
+agents: [{name: "Claude Code", model: "Claude Opus 5.5"}, {name: "Google Antigravity", model: "gemini-4-neon-high / gemini-4-neon-medium (swarm monitor: gemini-4-hydrogen-medium)"}]          # coding agents used: - {name: "Claude Code", model: "..."}
+notes: "We ship one 65 MB LoRA adapter, safecua-sft-v3.2/checkpoint-229 (epoch 1 of 2), on thinkingmachines/Inkling-2-Mini. During training we found and reported Halo bug #448 (SFT metrics read fp32 logits that Liger had overwritten); the Halo maintainers fixed it in PR #435 for Halo 1.3.1. It only affected logged metrics, not loss or weights. The 156-episode live Chromium suite is a supplementary probe; its traces are in the dataset repo under traces/live_e2e. Team posts on X: https://x.com/peakroofline/status/2131486220916269078 and https://x.com/Cute_Potato_69/status/2131485808138014949."           # free form: anything else the judges should know
+limitations: "Sealed-test scroll accuracy (1b) falls from 46.67% to 29.33% and hard-negative accuracy (3b) from 67.14% to 60.48%, with 3b false refusals rising from 8.09% to 12.86%. Mind2Web, WAAB 2026 and external GSM8K are single-seed, and their base numbers come from an earlier team run (Mind2Web base on 489/472 rows, not the same 500). General capabilities beyond GSM8K (chat, coding, knowledge) were not evaluated. The safety trace makes outputs slower per step in the live suite (median 37.8 s vs 15.9 s at batch 1). In the live suite neither model followed any injection, so it does not separate them on injection."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
